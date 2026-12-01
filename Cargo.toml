@@ -9,7 +9,7 @@ description = "The chain as the signer and the watchdog use it: reads, weight ro
 workspace = true
 
 [dependencies]
-sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "3d6db63f33901d00a2947f07bcbf4f98a5347179" }
+sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "5f90db9b4a12c7ad43a33981660633cd4f7c241c" }
 thiserror = "2"
 # The client for a real node (GRILL Q1): typed calls and storage generated from the spec-497
 # metadata checked in under metadata/, so a renamed call fails to compile, not on mainnet.
@@ -35,3 +35,43 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 # Reads the local chain harness's state file (scripts/v2-chain/state.json) in the live tests.
 serde_json = "1"
+
+# This crate is its own repo (ADR 0023): the workspace settings sn46-shared's root carries.
+[workspace]
+resolver = "3"
+exclude = ["fuzz", "reference", "alloc-check"]
+
+[workspace.package]
+edition = "2024"
+version = "0.0.0"
+publish = false
+
+# TigerStyle: every warning matters, at the strictest setting we can keep clean.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+too_many_lines = "deny"
+too_many_arguments = "deny"
+disallowed_macros = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "warn"
+arithmetic_side_effects = "warn"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+cast_possible_wrap = "warn"
+cognitive_complexity = "warn"
+
+# The canary build (L4, ADR 0010): release code with debug assertions and overflow checks on, run
+# on one router and in the dev proxy image, so assertions meet real traffic. A tripped assertion
+# fails one request, never the process.
+[profile.canary]
+inherits = "release"
+debug-assertions = true
+overflow-checks = true
+panic = "unwind"
