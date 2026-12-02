@@ -88,6 +88,9 @@ pub struct Metagraph {
     pub netuid: Netuid,
     pub block: Block,
     pub owner_coldkey: Coldkey,
+    /// `SubnetOwnerHotkey`: the one hotkey whose weight on its own UID the chain keeps (and, being
+    /// the owner's, burns). `None` when unset.
+    pub owner_hotkey: Option<Hotkey>,
     /// Sorted by UID, at most [`NEURONS_MAX`].
     pub neurons: Vec<Neuron>,
 }
@@ -97,6 +100,11 @@ impl Metagraph {
         debug_assert!(self.neurons.is_sorted_by(|a, b| a.uid < b.uid), "search needs order");
         let at = self.neurons.binary_search_by_key(&uid, |n| n.uid).ok()?;
         self.neurons.get(at)
+    }
+    /// Whether `hotkey` is the subnet owner's hotkey: only then may its row put the burn on its
+    /// own UID (the chain keeps the owner's self-weight and burns it, experiment B; v1 burns so).
+    pub fn is_owner_hotkey(&self, hotkey: &Hotkey) -> bool {
+        self.owner_hotkey.as_ref() == Some(hotkey)
     }
     pub fn uid_of(&self, hotkey: &Hotkey) -> Option<Uid> {
         self.neurons.iter().find(|n| n.hotkey == *hotkey).map(|n| n.uid)

@@ -341,15 +341,15 @@ async fn a_reveal_that_lands_after_its_epoch_pays_at_the_next_one() {
     fake.advance(fake.blocks_to_epoch());
     let epoch = ours.subnet(NETUID).await.unwrap().last_epoch_block;
     let chain = ours.clone();
+    // Paid by our row: the miner far ahead of the burn UID (with no row yet, Null splits equally).
     let paid = move |b: Block| {
         let chain = chain.clone();
         async move {
-            let before = Block::new(b.get() - 1);
-            let earlier = chain.hotkey_alpha_at(NETUID, &hot(4), before).await.unwrap();
-            chain.hotkey_alpha_at(NETUID, &hot(4), b).await.unwrap() > earlier
+            let emitted = chain.miner_emission_at(NETUID, b).await.unwrap().unwrap();
+            emitted[3] > emitted[0]
         }
     };
-    assert!(!paid(epoch).await, "the epoch ran by the old row");
+    assert!(!paid(epoch).await, "the epoch ran by the old row (none: an equal split)");
     fake.advance(sn46_chain::REVEAL_LAG_MAX);
     let revealed = sn46_chain::confirm_reveal(&ours, NETUID, &hot(2), &committed).await.unwrap();
     assert_eq!(revealed.get(), epoch.get() + 1);
@@ -376,4 +376,55 @@ async fn stake_dividends_raise_a_staked_miners_alpha_but_not_its_incentive() {
     let incentive = ours.miner_emission_at(NETUID, epoch).await.unwrap().unwrap()[3];
     assert!(incentive > 0);
     assert!(after - before > incentive, "the alpha change holds a dividend on top");
+}
+
+#[tokio::test]
+async fn the_owner_hotkey_keeps_its_self_weight_and_burns_it_any_other_loses_it() {
+    for owner in [true, false] {
+        let fake = chain(ConsensusMode::Null, false);
+        let ours = fake.client(hot(2));
+        // The leader UID 1 under the owner's coldkey, its burn entry on itself.
+        fake.set_owner_hotkey(owner.then(|| hot(2)));
+        let row = WeightRow::for_mode(
+            ConsensusMode::Null,
+            vec![(Uid::new(3), 65_535)],
+            (Uid::new(1), 65_535),
+        )
+        .unwrap();
+        ours.set_weights(NETUID, &row).await.unwrap();
+        let graph = ours.metagraph(NETUID).await.unwrap();
+        assert_eq!(graph.is_owner_hotkey(&hot(2)), owner);
+        fake.advance(fake.blocks_to_epoch());
+        let epoch = ours.subnet(NETUID).await.unwrap().last_epoch_block;
+        let emitted = ours.miner_emission_at(NETUID, epoch).await.unwrap().unwrap();
+        let pool = 410 * 40;
+        if owner {
+            assert_eq!((emitted[1], emitted[3]), (pool / 2, pool / 2), "half kept for the burn");
+            let burned = ours.hotkey_alpha_at(NETUID, &hot(2), epoch).await.unwrap();
+            assert_eq!(burned, 0, "the owner hotkey's share is burned, not credited");
+        } else {
+            assert_eq!((emitted[1], emitted[3]), (0, pool), "the self-weight is dropped");
+        }
+    }
+}
+
+#[tokio::test]
+async fn null_with_no_weight_left_pays_every_uid_equally_and_history_stays_put() {
+    // Codex pass 1: a non-owner leader's self-only row is masked to nothing, and Null then splits
+    // the pool equally over every registered UID; and a later stake change does not rewrite the
+    // metagraph of an earlier block.
+    let fake = chain(ConsensusMode::Null, false);
+    let ours = fake.client(hot(2));
+    let selfish = WeightRow::for_mode(ConsensusMode::Null, vec![], (Uid::new(1), 65_535)).unwrap();
+    ours.set_weights(NETUID, &selfish).await.unwrap();
+    fake.advance(fake.blocks_to_epoch());
+    let epoch = ours.subnet(NETUID).await.unwrap().last_epoch_block;
+    let emitted = ours.miner_emission_at(NETUID, epoch).await.unwrap().unwrap();
+    assert_eq!(emitted, vec![410 * 10; 4], "equal quarters of 40 blocks of 410");
+    fake.advance(1);
+    fake.set_stake(Uid::new(2), 1_000_000);
+    let then = ours.metagraph_at(NETUID, epoch).await.unwrap();
+    assert_eq!(then.stake_leader(), Some(Uid::new(1)), "the leader as it was at the epoch");
+    let now = ours.metagraph_at(NETUID, ours.head().await.unwrap().block).await.unwrap();
+    assert_eq!(now.stake_leader(), Some(Uid::new(2)));
 }
