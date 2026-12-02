@@ -44,13 +44,20 @@ struct Commit {
 /// One UID's stored rows as (block, row), oldest first.
 type RowHistory = Vec<(u64, Vec<(Uid, u16)>)>;
 
+/// The neurons and the owner hotkey from a block on (`set_stake`, `set_owner_hotkey`).
+type Snapshot = (u64, Vec<Neuron>, Option<Hotkey>);
+
 #[derive(Debug)]
 struct State {
     runtime: Runtime,
     block: u64,
     params: SubnetParams,
     owner_coldkey: Coldkey,
+    owner_hotkey: Option<Hotkey>,
     neurons: Vec<Neuron>,
+    /// Every change of the neurons or the owner hotkey, oldest first, so `metagraph_at` an earlier
+    /// block reads what was true then (Codex pass 1).
+    snapshots: Vec<Snapshot>,
     weights: BTreeMap<Uid, Vec<(Uid, u16)>>,
     /// Every row stored, per UID, as (block, row), oldest first.
     rows: BTreeMap<Uid, RowHistory>,
@@ -125,6 +132,8 @@ impl FakeChain {
             block,
             params: subnet.params,
             owner_coldkey: subnet.owner_coldkey,
+            owner_hotkey: None,
+            snapshots: vec![(block, subnet.neurons.clone(), None)],
             neurons: subnet.neurons,
             weights: BTreeMap::new(),
             rows: BTreeMap::new(),
@@ -240,13 +249,27 @@ impl FakeChain {
     pub fn set_dividend_per_epoch(&self, rao: u64) {
         lock(&self.state).dividend_per_epoch = rao;
     }
+    /// `SubnetOwnerHotkey` from now on.
+    pub fn set_owner_hotkey(&self, hotkey: Option<Hotkey>) {
+        let mut s = lock(&self.state);
+        s.owner_hotkey = hotkey;
+        snapshot(&mut s);
+    }
     /// The alpha staked on `uid`'s hotkey from now on.
     pub fn set_stake(&self, uid: Uid, rao: u64) {
         let mut s = lock(&self.state);
         if let Some(neuron) = s.neurons.iter_mut().find(|n| n.uid == uid) {
             neuron.stake_rao = rao;
         }
+        snapshot(&mut s);
     }
+}
+
+/// Records the neurons and the owner hotkey as they are from the current block on.
+fn snapshot(s: &mut State) {
+    let (block, neurons, owner) = (s.block, s.neurons.clone(), s.owner_hotkey);
+    s.snapshots.retain(|(at, _, _)| *at != block);
+    s.snapshots.push((block, neurons, owner));
 }
 
 fn timestamp_of(block: u64) -> u64 {
@@ -290,19 +313,31 @@ fn counting_row(s: &State) -> Option<Vec<(Uid, u16)>> {
             permitted.max_by_key(|n| (n.stake_rao, std::cmp::Reverse(n.uid)))?.uid
         }
     };
-    s.weights.get(&uid).cloned()
+    // The chain drops a validator's weight on its own UID, except the subnet owner hotkey's, which
+    // it keeps (and burns, being the owner's): experiment B, `null_winner_shares`.
+    let own = graph.neuron(uid).map(|n| n.hotkey);
+    let keeps_self = own.is_some_and(|hotkey| graph.is_owner_hotkey(&hotkey));
+    let row = s.weights.get(&uid)?;
+    Some(row.iter().copied().filter(|(target, _)| *target != uid || keeps_self).collect())
 }
 
 /// Pays the miners' pool by the counting row as the chain does (`apportion_units`: prefix floors
 /// in UID order, so the whole pool is paid), records it as the epoch's per-UID incentive (the
 /// `IncentiveAlphaEmittedToMiners` event) and adds it to `TotalHotkeyAlpha`, except for a UID of
-/// the owner's coldkey, which is burned (experiment B).
+/// the owner's coldkey or the owner hotkey, which is burned (experiment B, `get_owner_hotkeys`).
 fn pay_pool(s: &mut State, block: u64) {
     let pool = s.pending_server_emission;
     let width = s.neurons.last().map_or(0, |n| usize::from(n.uid.get()).saturating_add(1));
     let mut emissions = vec![0u64; width];
-    let row = counting_row(s).unwrap_or_default();
-    let sum = row.iter().fold(0u128, |sum, (_, w)| sum.saturating_add(u128::from(*w)));
+    let mut row = counting_row(s).unwrap_or_default();
+    let mut sum = row.iter().fold(0u128, |sum, (_, w)| sum.saturating_add(u128::from(*w)));
+    // Null with no weight left (no row, an all-zero row, or only a masked self-weight) pays every
+    // registered UID equally (`apportion_equal_units`, experiment B), which is the same prefix
+    // split over a row of ones.
+    if sum == 0 && s.params.mode == ConsensusMode::Null {
+        row = s.neurons.iter().map(|n| (n.uid, 1)).collect();
+        sum = u128::try_from(row.len()).unwrap_or(0);
+    }
     let (mut prefix, mut allocated) = (0u128, 0u64);
     for (uid, weight) in row.iter().filter(|_| sum > 0) {
         prefix = prefix.saturating_add(u128::from(*weight));
@@ -316,7 +351,8 @@ fn pay_pool(s: &mut State, block: u64) {
     debug_assert!(allocated <= pool, "no row pays more than the pool");
     for neuron in s.neurons.clone() {
         let paid = emissions.get(usize::from(neuron.uid.get())).copied().unwrap_or(0);
-        if paid > 0 && neuron.coldkey != s.owner_coldkey {
+        let owners = neuron.coldkey == s.owner_coldkey || s.owner_hotkey == Some(neuron.hotkey);
+        if paid > 0 && !owners {
             add_alpha(s, neuron.hotkey, block, paid);
         }
     }
@@ -452,6 +488,7 @@ fn metagraph_of(s: &State) -> Metagraph {
         netuid: s.params.netuid,
         block: Block::new(s.block),
         owner_coldkey: s.owner_coldkey,
+        owner_hotkey: s.owner_hotkey,
         neurons: s.neurons.clone(),
     }
 }
@@ -578,12 +615,15 @@ impl ChainClient for FakeClient {
     }
 
     async fn metagraph_at(&self, netuid: Netuid, block: Block) -> Result<Metagraph, ClientError> {
-        // The fake's neurons never change: the metagraph at any block is today's.
+        // The neurons and owner hotkey as the last change at or before `block` left them.
         self.read(|s| {
             if netuid != s.params.netuid {
                 return Err(ClientError::NoSubnet);
             }
-            Ok(Metagraph { block, ..metagraph_of(s) })
+            let then = s.snapshots.iter().rev().find(|(at, _, _)| *at <= block.get());
+            let (_, neurons, owner_hotkey) =
+                then.or(s.snapshots.first()).cloned().unwrap_or_default();
+            Ok(Metagraph { block, neurons, owner_hotkey, ..metagraph_of(s) })
         })
     }
 

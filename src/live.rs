@@ -206,6 +206,13 @@ impl LiveChain {
         Ok(neurons)
     }
 
+    /// `SubnetOwnerHotkey` in one block's state; the all-zero default means unset.
+    async fn owner_hotkey(&self, at: &AtBlock, n: Netuid) -> Result<Option<Hotkey>, ClientError> {
+        let api = spec498::storage().subtensor_module();
+        let hot = fetch(self.checks, at, api.subnet_owner_hotkey(), (netuid(n),)).await?;
+        Ok((hot.0 != [0; 32]).then(|| Hotkey::from_public_key(hot.0)))
+    }
+
     /// Sign, submit, wait for finality and read the outcome. Callers run it inside
     /// `with_deadline` together with their storage reads (Codex passes 4 and 5).
     async fn submit_unbounded<C: subxt::tx::Payload>(
@@ -324,11 +331,13 @@ impl ChainClient for LiveChain {
         let at = self.at().await?;
         let api = spec498::storage().subtensor_module();
         let owner = fetch(self.checks, &at, api.subnet_owner(), (netuid(n),)).await?;
+        let owner_hotkey = self.owner_hotkey(&at, n).await?;
         let neurons = self.neurons(&at, n).await?;
         Ok(Metagraph {
             netuid: n,
             block: Block::new(at.block_number()),
             owner_coldkey: Coldkey::from_public_key(owner.0),
+            owner_hotkey,
             neurons,
         })
     }
@@ -413,11 +422,13 @@ impl ChainClient for LiveChain {
         let at = self.api.at_block(block.get()).await.map_err(unavailable)?;
         let api = spec498::storage().subtensor_module();
         let owner = fetch(self.checks, &at, api.subnet_owner(), (netuid(n),)).await?;
+        let owner_hotkey = self.owner_hotkey(&at, n).await?;
         let neurons = self.neurons(&at, n).await?;
         Ok(Metagraph {
             netuid: n,
             block: Block::new(at.block_number()),
             owner_coldkey: Coldkey::from_public_key(owner.0),
+            owner_hotkey,
             neurons,
         })
     }
