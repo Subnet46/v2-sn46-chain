@@ -459,6 +459,39 @@ pub fn row_lists(row: &WeightRow) -> (Vec<u16>, Vec<u16>) {
     stored.iter().map(|(uid, weight)| (uid.get(), *weight)).unzip()
 }
 
+/// The longest the finalized head may stay on one block before the client calls the node lost:
+/// seven and a half 12-second blocks. Finney finalizes every block or two; a head that stands still
+/// longer is a stuck node or subscription, never a quiet chain, and a lost connection is made anew
+/// by the caller (the signer after a few outages, control's chain watch at once).
+pub const HEAD_STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Whether the finalized head still moves: what the live client checks on every read, so a head
+/// stuck on one block (2 Dec: control re-read one block for 52 minutes) becomes `Unavailable`
+/// within `HEAD_STALL_LIMIT` instead of a stale answer.
+#[derive(Debug, Default)]
+pub struct HeadWatch {
+    /// The highest finalized block seen and when it was first seen.
+    highest: Option<(u64, std::time::Instant)>,
+}
+
+impl HeadWatch {
+    /// Records a finalized `block` read at `now`. `Unavailable` when no higher block than the
+    /// highest seen has come for longer than `HEAD_STALL_LIMIT`. A lower block (another node
+    /// behind a load balancer) does not move the watch.
+    pub fn observe(&mut self, block: u64, now: std::time::Instant) -> Result<(), ClientError> {
+        match self.highest {
+            Some((highest, since)) if block <= highest => {
+                let still = now.saturating_duration_since(since);
+                if still > HEAD_STALL_LIMIT { Err(ClientError::Unavailable) } else { Ok(()) }
+            }
+            _ => {
+                self.highest = Some((block, now));
+                Ok(())
+            }
+        }
+    }
+}
+
 /// How strictly the live client checks the node's metadata against the one it was generated for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ChainChecks {
