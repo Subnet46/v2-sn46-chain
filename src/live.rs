@@ -2,8 +2,11 @@
 //! under `metadata/`. Rows are read and written for mechanism 0, whose storage index is the
 //! netuid.
 
+use std::sync::Arc;
+
 use sn46_types::epoch::{ConsensusMode, WeightRow};
 use sn46_types::ids::{Block, Coldkey, Hotkey, Netuid, Uid};
+use subxt::backend::{ChainHeadBackend, CombinedBackend, LegacyBackend};
 use subxt::{OnlineClient, SubstrateConfig};
 use subxt_signer::sr25519::Keypair;
 
@@ -52,6 +55,23 @@ fn unavailable<E>(_: E) -> ClientError {
     ClientError::Unavailable
 }
 
+/// The node's RPC as `chainHead_v1` with the legacy methods behind it, never `archive_v1`: the
+/// finney entrypoint lists the archive methods in `rpc_methods` and answers "Method not found" to
+/// them, and subxt's default backend would take every storage read there.
+async fn backend(
+    client: subxt::rpcs::RpcClient,
+) -> Result<CombinedBackend<SubstrateConfig>, ClientError> {
+    CombinedBackend::builder()
+        .with_chainhead_backend(
+            ChainHeadBackend::builder().build_with_background_driver(client.clone()),
+        )
+        .with_legacy_backend(LegacyBackend::builder().build(client.clone()))
+        .no_default_backends()
+        .build_with_background_driver(client)
+        .await
+        .map_err(unavailable)
+}
+
 impl LiveChain {
     /// Connect and check the runtime is the one this build was generated for (start-up check).
     pub async fn connect(url: &str, signer: Keypair) -> Result<Self, ClientError> {
@@ -70,8 +90,9 @@ impl LiveChain {
         }
         let client = subxt::rpcs::RpcClient::from_insecure_url(url).await.map_err(unavailable)?;
         let rpc = subxt::rpcs::LegacyRpcMethods::new(client.clone());
-        let api =
-            OnlineClient::<SubstrateConfig>::from_rpc_client(client).await.map_err(unavailable)?;
+        let api = OnlineClient::<SubstrateConfig>::from_backend(Arc::new(backend(client).await?))
+            .await
+            .map_err(unavailable)?;
         let at = api.at_current_block().await.map_err(unavailable)?;
         let fits = match checks {
             ChainChecks::Strict => spec497::is_codegen_valid_for(at.metadata_ref()),
