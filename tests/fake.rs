@@ -284,7 +284,23 @@ async fn an_epoch_pays_the_pool_by_the_counting_row_into_hotkey_alpha_and_burns_
     let miner_before = ours.hotkey_alpha_at(NETUID, &hot(4), before).await.unwrap();
     let miner_after = ours.hotkey_alpha_at(NETUID, &hot(4), epoch).await.unwrap();
     let pool_at_epoch = 410 * 40;
-    assert_eq!(miner_after - miner_before, pool_at_epoch * 65_535 / 85_535);
+    // The chain's prefix floors in UID order: the burn UID 0 first takes floor(20,000 x 16,400 /
+    // 85,535) = 3,834, the miner the rest of the pool, 12,566 (one more than its own floor).
+    assert_eq!(miner_after - miner_before, pool_at_epoch - pool_at_epoch * 20_000 / 85_535);
+    let emitted = ours.miner_emission_at(NETUID, epoch).await.unwrap().unwrap();
+    assert_eq!(emitted.iter().sum::<u64>(), pool_at_epoch, "the event is the whole pool");
+    assert_eq!((emitted[0], emitted[3]), (3_834, 12_566), "the owner's share is in the event");
+    assert_eq!(ours.miner_emission_at(NETUID, Block::new(epoch.get() - 1)).await.unwrap(), None);
+    assert_eq!(
+        ours.weights_at(NETUID, Uid::new(1), Block::new(epoch.get() - 1)).await.unwrap(),
+        row.stored()
+    );
+    assert!(
+        ours.weights_at(NETUID, Uid::new(1), Block::new(before.get() - 1))
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let owner_credit = ours.hotkey_alpha_at(NETUID, &hot(1), epoch).await.unwrap();
     assert_eq!(owner_credit, 0, "the owner's UID is burned, not credited");
     let graph = ours.metagraph_at(NETUID, before).await.unwrap();
@@ -341,4 +357,23 @@ async fn a_reveal_that_lands_after_its_epoch_pays_at_the_next_one() {
     let next = ours.subnet(NETUID).await.unwrap().last_epoch_block;
     assert_eq!(sn46_chain::first_epoch_from(&ours, NETUID, revealed).await.unwrap(), Some(next));
     assert!(paid(next).await, "the revealed row paid at the next epoch");
+}
+
+#[tokio::test]
+async fn stake_dividends_raise_a_staked_miners_alpha_but_not_its_incentive() {
+    let fake = chain(ConsensusMode::Null, false);
+    let ours = fake.client(hot(2));
+    let row =
+        WeightRow::for_mode(ConsensusMode::Null, vec![(Uid::new(3), 65_535)], (Uid::new(0), 1))
+            .unwrap();
+    ours.set_weights(NETUID, &row).await.unwrap();
+    fake.set_stake(Uid::new(3), 1_000);
+    fake.set_dividend_per_epoch(7_000);
+    fake.advance(fake.blocks_to_epoch());
+    let epoch = ours.subnet(NETUID).await.unwrap().last_epoch_block;
+    let before = ours.hotkey_alpha_at(NETUID, &hot(4), Block::new(epoch.get() - 1)).await.unwrap();
+    let after = ours.hotkey_alpha_at(NETUID, &hot(4), epoch).await.unwrap();
+    let incentive = ours.miner_emission_at(NETUID, epoch).await.unwrap().unwrap()[3];
+    assert!(incentive > 0);
+    assert!(after - before > incentive, "the alpha change holds a dividend on top");
 }

@@ -254,8 +254,27 @@ pub trait ChainClient: Send + Sync {
         netuid: Netuid,
         block: Block,
     ) -> impl Future<Output = Result<u64, ClientError>> + Send;
-    /// `TotalHotkeyAlpha[hotkey, netuid]` as of `block`, in rao. What an epoch credited a miner is
-    /// its change across the epoch block (experiment B).
+    /// `Weights[netuid, uid]` as of `block`: the row as stored then, every non-zero entry sorted
+    /// by UID. The epoch at block `b` pays by the row stored at `b - 1` (its coinbase runs before
+    /// the block's extrinsics), or by the row a reveal in `b` stored.
+    fn weights_at(
+        &self,
+        netuid: Netuid,
+        uid: Uid,
+        block: Block,
+    ) -> impl Future<Output = Result<Vec<(Uid, u16)>, ClientError>> + Send;
+    /// What the epoch run in `block` paid each UID as miner incentive, UID-indexed: the
+    /// `IncentiveAlphaEmittedToMiners` event of mechanism 0 (whose storage index is the netuid).
+    /// Its sum is the whole miners' pool the epoch distributed, the epoch block's own accrual
+    /// included (which `PendingServerEmission` one block earlier misses). `None` when no epoch of
+    /// the subnet ran in `block`.
+    fn miner_emission_at(
+        &self,
+        netuid: Netuid,
+        block: Block,
+    ) -> impl Future<Output = Result<Option<Vec<u64>>, ClientError>> + Send;
+    /// `TotalHotkeyAlpha[hotkey, netuid]` as of `block`, in rao. Not what an epoch credited a
+    /// miner: its change also holds stake dividends and moved stake (issue 14).
     fn hotkey_alpha_at(
         &self,
         netuid: Netuid,

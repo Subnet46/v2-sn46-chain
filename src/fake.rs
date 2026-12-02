@@ -41,6 +41,9 @@ struct Commit {
     missed: u8,
 }
 
+/// One UID's stored rows as (block, row), oldest first.
+type RowHistory = Vec<(u64, Vec<(Uid, u16)>)>;
+
 #[derive(Debug)]
 struct State {
     runtime: Runtime,
@@ -49,6 +52,8 @@ struct State {
     owner_coldkey: Coldkey,
     neurons: Vec<Neuron>,
     weights: BTreeMap<Uid, Vec<(Uid, u16)>>,
+    /// Every row stored, per UID, as (block, row), oldest first.
+    rows: BTreeMap<Uid, RowHistory>,
     last_update: BTreeMap<Uid, u64>,
     commits: Vec<Commit>,
     /// Drand rounds the chain lags behind real time (its off-chain worker).
@@ -66,6 +71,11 @@ struct State {
     alpha: BTreeMap<Hotkey, Vec<(u64, u64)>>,
     /// Rao added to the miners' pool per block.
     emission_per_block: u64,
+    /// What each epoch paid every UID as miner incentive (`IncentiveAlphaEmittedToMiners`),
+    /// UID-indexed, by epoch block.
+    emissions: BTreeMap<u64, Vec<u64>>,
+    /// Rao each epoch pays the staked neurons, pro rata to stake (the validator slot).
+    dividend_per_epoch: u64,
     events: BTreeMap<u64, Vec<Event>>,
     /// The row stored for a hotkey at the end of a block whose reveal opened one of its commits.
     revealed: BTreeMap<(u64, Uid), Vec<(Uid, u16)>>,
@@ -117,6 +127,7 @@ impl FakeChain {
             owner_coldkey: subnet.owner_coldkey,
             neurons: subnet.neurons,
             weights: BTreeMap::new(),
+            rows: BTreeMap::new(),
             last_update: BTreeMap::new(),
             commits: Vec::new(),
             drand_lag: 1,
@@ -127,6 +138,8 @@ impl FakeChain {
             pending_server_emission: 0,
             alpha: BTreeMap::new(),
             emission_per_block: subnet.emission_per_block,
+            emissions: BTreeMap::new(),
+            dividend_per_epoch: 0,
             events: BTreeMap::new(),
             revealed: BTreeMap::new(),
             reveal_lag: 0,
@@ -222,6 +235,18 @@ impl FakeChain {
     pub fn set_finality_lag(&self, blocks: u64) {
         lock(&self.state).finality_lag = blocks;
     }
+    /// Rao each epoch pays as stake dividends to every staked neuron, pro rata to stake, into
+    /// `TotalHotkeyAlpha` (under Null every staked UID receives them, experiment B).
+    pub fn set_dividend_per_epoch(&self, rao: u64) {
+        lock(&self.state).dividend_per_epoch = rao;
+    }
+    /// The alpha staked on `uid`'s hotkey from now on.
+    pub fn set_stake(&self, uid: Uid, rao: u64) {
+        let mut s = lock(&self.state);
+        if let Some(neuron) = s.neurons.iter_mut().find(|n| n.uid == uid) {
+            neuron.stake_rao = rao;
+        }
+    }
 }
 
 fn timestamp_of(block: u64) -> u64 {
@@ -268,27 +293,59 @@ fn counting_row(s: &State) -> Option<Vec<(Uid, u16)>> {
     s.weights.get(&uid).cloned()
 }
 
-/// Pays the miners' pool by the counting row, `pool x w / sum(w)` floored, into
-/// `TotalHotkeyAlpha`; a UID of the owner's coldkey is burned, not credited (experiment B).
+/// Pays the miners' pool by the counting row as the chain does (`apportion_units`: prefix floors
+/// in UID order, so the whole pool is paid), records it as the epoch's per-UID incentive (the
+/// `IncentiveAlphaEmittedToMiners` event) and adds it to `TotalHotkeyAlpha`, except for a UID of
+/// the owner's coldkey, which is burned (experiment B).
 fn pay_pool(s: &mut State, block: u64) {
     let pool = s.pending_server_emission;
-    let Some(row) = counting_row(s) else { return };
-    let sum: u128 = row.iter().map(|(_, w)| u128::from(*w)).sum();
-    if sum == 0 {
-        return;
-    }
-    for (uid, w) in row {
-        let Some(neuron) = s.neurons.iter().find(|n| n.uid == uid).copied() else { continue };
-        if neuron.coldkey == s.owner_coldkey {
-            continue;
+    let width = s.neurons.last().map_or(0, |n| usize::from(n.uid.get()).saturating_add(1));
+    let mut emissions = vec![0u64; width];
+    let row = counting_row(s).unwrap_or_default();
+    let sum = row.iter().fold(0u128, |sum, (_, w)| sum.saturating_add(u128::from(*w)));
+    let (mut prefix, mut allocated) = (0u128, 0u64);
+    for (uid, weight) in row.iter().filter(|_| sum > 0) {
+        prefix = prefix.saturating_add(u128::from(*weight));
+        let through = prefix.saturating_mul(u128::from(pool)).checked_div(sum).unwrap_or(0);
+        let through = u64::try_from(through).unwrap_or(pool);
+        if let Some(slot) = emissions.get_mut(usize::from(uid.get())) {
+            *slot = through.saturating_sub(allocated);
         }
-        let paid = u128::from(pool).saturating_mul(u128::from(w)).checked_div(sum).unwrap_or(0);
-        let paid = u64::try_from(paid).unwrap_or(u64::MAX);
-        debug_assert!(paid <= pool, "no entry is paid more than the pool");
-        let history = s.alpha.entry(neuron.hotkey).or_default();
-        let before = history.last().map_or(0, |(_, total)| *total);
-        history.push((block, before.saturating_add(paid)));
+        allocated = through;
     }
+    debug_assert!(allocated <= pool, "no row pays more than the pool");
+    for neuron in s.neurons.clone() {
+        let paid = emissions.get(usize::from(neuron.uid.get())).copied().unwrap_or(0);
+        if paid > 0 && neuron.coldkey != s.owner_coldkey {
+            add_alpha(s, neuron.hotkey, block, paid);
+        }
+    }
+    s.emissions.insert(block, emissions);
+}
+
+/// The validator slot: `dividend_per_epoch` to every staked neuron, pro rata to its stake.
+fn pay_dividends(s: &mut State, block: u64) {
+    let total = s.neurons.iter().fold(0u128, |sum, n| sum.saturating_add(u128::from(n.stake_rao)));
+    let budget = u128::from(s.dividend_per_epoch);
+    for neuron in s.neurons.clone() {
+        let share = budget.saturating_mul(u128::from(neuron.stake_rao)).checked_div(total);
+        let share = u64::try_from(share.unwrap_or(0)).unwrap_or(0);
+        if share > 0 {
+            add_alpha(s, neuron.hotkey, block, share);
+        }
+    }
+}
+
+fn add_alpha(s: &mut State, hotkey: Hotkey, block: u64, rao: u64) {
+    let history = s.alpha.entry(hotkey).or_default();
+    let before = history.last().map_or(0, |(_, total)| *total);
+    history.push((block, before.saturating_add(rao)));
+}
+
+/// Stores `row` as `uid`'s, remembering when.
+fn store_row(s: &mut State, uid: Uid, row: Vec<(Uid, u16)>, block: u64) {
+    s.weights.insert(uid, row.clone());
+    s.rows.entry(uid).or_default().push((block, row));
 }
 
 fn run_epoch(s: &mut State) {
@@ -324,6 +381,7 @@ fn run_epoch(s: &mut State) {
     // this epoch pays by the old row.
     apply_due_reveals(s);
     pay_pool(s, block);
+    pay_dividends(s, block);
     s.pending_server_emission = 0;
 }
 
@@ -334,7 +392,7 @@ fn apply_due_reveals(s: &mut State) {
         std::mem::take(&mut s.due_reveals).into_iter().partition(|(at, _)| *at <= block);
     s.due_reveals = later;
     for (_, commit) in due {
-        s.weights.insert(commit.uid, commit.row.clone());
+        store_row(s, commit.uid, commit.row.clone(), block);
         s.revealed.insert((block, commit.uid), commit.row.clone());
         s.last_update.insert(commit.uid, block);
         let events = s.events.entry(block).or_default();
@@ -463,7 +521,7 @@ impl ChainClient for FakeClient {
         let (uids, weights) = row_lists(row);
         debug_assert_eq!(uids.len(), weights.len());
         let block = s.block;
-        s.weights.insert(uid, row.stored());
+        store_row(&mut s, uid, row.stored(), block);
         s.last_update.insert(uid, block);
         s.events.entry(block).or_default().push(Event::WeightsSet { uid });
         Ok(Landed { block: Block::new(block) })
@@ -541,6 +599,35 @@ impl ChainClient for FakeClient {
             // Collected every block since the last epoch at or before `block`.
             let last = s.epochs.iter().rev().find(|e| **e <= block.get()).copied().unwrap_or(0);
             Ok(s.emission_per_block.saturating_mul(block.get().saturating_sub(last)))
+        })
+    }
+
+    async fn weights_at(
+        &self,
+        netuid: Netuid,
+        uid: Uid,
+        block: Block,
+    ) -> Result<Vec<(Uid, u16)>, ClientError> {
+        self.read(|s| {
+            if netuid != s.params.netuid {
+                return Err(ClientError::NoSubnet);
+            }
+            let history = s.rows.get(&uid).map_or(&[][..], Vec::as_slice);
+            let at = history.iter().rev().find(|(b, _)| *b <= block.get());
+            Ok(at.map(|(_, row)| row.clone()).unwrap_or_default())
+        })
+    }
+
+    async fn miner_emission_at(
+        &self,
+        netuid: Netuid,
+        block: Block,
+    ) -> Result<Option<Vec<u64>>, ClientError> {
+        self.read(|s| {
+            if netuid != s.params.netuid {
+                return Err(ClientError::NoSubnet);
+            }
+            Ok(s.emissions.get(&block.get()).cloned())
         })
     }
 
