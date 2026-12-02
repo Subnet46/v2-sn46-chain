@@ -9,7 +9,7 @@ description = "The chain as the signer and the watchdog use it: reads, weight ro
 workspace = true
 
 [dependencies]
-sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "5f90db9b4a12c7ad43a33981660633cd4f7c241c" }
+sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "410777502d08d4c76f435cac4b5d7186778f9ec2" }
 thiserror = "2"
 # The client for a real node (GRILL Q1): typed calls and storage generated from the spec-497
 # metadata checked in under metadata/, so a renamed call fails to compile, not on mainnet.
