@@ -6,13 +6,13 @@ use std::sync::Arc;
 
 use sn46_types::epoch::{ConsensusMode, WeightRow};
 use sn46_types::ids::{Block, Coldkey, Hotkey, Netuid, Uid};
-use subxt::backend::{ChainHeadBackend, CombinedBackend, LegacyBackend};
+use subxt::backend::LegacyBackend;
 use subxt::{OnlineClient, SubstrateConfig};
 use subxt_signer::sr25519::Keypair;
 
 use crate::{
-    ChainChecks, ChainClient, ClientError, Head, Landed, Metagraph, NEURONS_MAX, Neuron, Refusal,
-    Runtime, SubnetParams, row_lists,
+    ChainChecks, ChainClient, ClientError, Head, HeadWatch, Landed, Metagraph, NEURONS_MAX, Neuron,
+    Refusal, Runtime, SubnetParams, row_lists,
 };
 
 #[subxt::subxt(runtime_metadata_path = "metadata/spec-497.scale")]
@@ -42,6 +42,8 @@ pub struct LiveChain {
     rpc: subxt::rpcs::LegacyRpcMethods<subxt::config::RpcConfigFor<SubstrateConfig>>,
     signer: Keypair,
     checks: ChainChecks,
+    /// When the finalized head last moved: a head stuck on one block is an outage.
+    head_watch: std::sync::Mutex<HeadWatch>,
 }
 
 impl std::fmt::Debug for LiveChain {
@@ -55,21 +57,19 @@ fn unavailable<E>(_: E) -> ClientError {
     ClientError::Unavailable
 }
 
-/// The node's RPC as `chainHead_v1` with the legacy methods behind it, never `archive_v1`: the
-/// finney entrypoint lists the archive methods in `rpc_methods` and answers "Method not found" to
-/// them, and subxt's default backend would take every storage read there.
-async fn backend(
-    client: subxt::rpcs::RpcClient,
-) -> Result<CombinedBackend<SubstrateConfig>, ClientError> {
-    CombinedBackend::builder()
-        .with_chainhead_backend(
-            ChainHeadBackend::builder().build_with_background_driver(client.clone()),
-        )
-        .with_legacy_backend(LegacyBackend::builder().build(client.clone()))
-        .no_default_backends()
-        .build_with_background_driver(client)
-        .await
-        .map_err(unavailable)
+/// The node's legacy RPC only (`chain_getFinalizedHead`, `state_getStorage`,
+/// `author_submitAndWatchExtrinsic`): never `chainHead_v1` and never `archive_v1`.
+///
+/// - `archive_v1`: the finney entrypoint lists it in `rpc_methods` and answers "Method not found".
+/// - `chainHead_v1`: behind the entrypoint's load balancer a `chainHead_v1_follow` subscription
+///   goes silent right after `initialized` (no `finalized`, no `stop`, no error) and every
+///   `chainHead_v1_storage` on it answers "Unknown chainHead follow subscription". subxt then hands
+///   out the last cached finalized block for ever and every read falls back to legacy at that
+///   block, until the node prunes it 256 blocks later ("chain unavailable"): control's chain watch
+///   re-read one block for up to 52 minutes, three times on 2 Dec
+///   (`campaigns/switch-credits-20261202/STALL.md`).
+fn backend(client: subxt::rpcs::RpcClient) -> LegacyBackend<SubstrateConfig> {
+    LegacyBackend::builder().build(client)
 }
 
 impl LiveChain {
@@ -90,7 +90,7 @@ impl LiveChain {
         }
         let client = subxt::rpcs::RpcClient::from_insecure_url(url).await.map_err(unavailable)?;
         let rpc = subxt::rpcs::LegacyRpcMethods::new(client.clone());
-        let api = OnlineClient::<SubstrateConfig>::from_backend(Arc::new(backend(client).await?))
+        let api = OnlineClient::<SubstrateConfig>::from_backend(Arc::new(backend(client)))
             .await
             .map_err(unavailable)?;
         let at = api.at_current_block().await.map_err(unavailable)?;
@@ -101,11 +101,17 @@ impl LiveChain {
         if !fits {
             return Err(ClientError::RuntimeMismatch { got: at.spec_version() });
         }
-        Ok(Self { api, rpc, signer, checks })
+        let head_watch = std::sync::Mutex::new(HeadWatch::default());
+        Ok(Self { api, rpc, signer, checks, head_watch })
     }
 
+    /// The finalized block, refused as `Unavailable` once it has stayed one block for longer than
+    /// `HEAD_STALL_LIMIT` (the caller reconnects).
     async fn at(&self) -> Result<AtBlock, ClientError> {
-        self.api.at_current_block().await.map_err(unavailable)
+        let at = self.api.at_current_block().await.map_err(unavailable)?;
+        let mut watch = self.head_watch.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        watch.observe(at.block_number(), std::time::Instant::now())?;
+        Ok(at)
     }
 }
 
