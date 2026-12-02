@@ -428,6 +428,43 @@ impl ChainClient for LiveChain {
         Ok(fetch(self.checks, &at, api.pending_server_emission(), (netuid(n),)).await?.0)
     }
 
+    async fn weights_at(
+        &self,
+        n: Netuid,
+        uid: Uid,
+        block: Block,
+    ) -> Result<Vec<(Uid, u16)>, ClientError> {
+        let at = self.api.at_block(block.get()).await.map_err(unavailable)?;
+        let api = spec497::storage().subtensor_module();
+        let row = fetch(self.checks, &at, api.weights(), (index(n), uid.get())).await?;
+        let mut row: Vec<(Uid, u16)> =
+            row.into_iter().filter(|(_, w)| *w > 0).map(|(u, w)| (Uid::new(u), w)).collect();
+        row.sort_unstable_by_key(|(u, _)| *u);
+        Ok(row)
+    }
+
+    async fn miner_emission_at(
+        &self,
+        n: Netuid,
+        block: Block,
+    ) -> Result<Option<Vec<u64>>, ClientError> {
+        use spec497::subtensor_module::events::IncentiveAlphaEmittedToMiners;
+        let at = self.api.at_block(block.get()).await.map_err(unavailable)?;
+        let events = at.events().fetch().await.map_err(unavailable)?;
+        let mut found = None;
+        for event in events.find::<IncentiveAlphaEmittedToMiners>() {
+            let event = event.map_err(|_| ClientError::Decode("miner emission event"))?;
+            if event.netuid.0 != index(n).0 {
+                continue;
+            }
+            if found.is_some() || event.emissions.len() > NEURONS_MAX {
+                return Err(ClientError::Decode("miner emission event"));
+            }
+            found = Some(event.emissions.iter().map(|alpha| alpha.0).collect());
+        }
+        Ok(found)
+    }
+
     async fn hotkey_alpha_at(
         &self,
         n: Netuid,

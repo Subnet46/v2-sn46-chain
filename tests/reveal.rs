@@ -304,6 +304,21 @@ impl ChainClient for Crossing {
     async fn pending_server_emission_at(&self, n: Netuid, b: Block) -> Result<u64, ClientError> {
         self.inner.pending_server_emission_at(n, b).await
     }
+    async fn weights_at(
+        &self,
+        n: Netuid,
+        u: Uid,
+        b: Block,
+    ) -> Result<Vec<(Uid, u16)>, ClientError> {
+        self.inner.weights_at(n, u, b).await
+    }
+    async fn miner_emission_at(
+        &self,
+        n: Netuid,
+        b: Block,
+    ) -> Result<Option<Vec<u64>>, ClientError> {
+        self.inner.miner_emission_at(n, b).await
+    }
     async fn hotkey_alpha_at(
         &self,
         n: Netuid,
