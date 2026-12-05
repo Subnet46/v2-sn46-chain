@@ -1,4 +1,4 @@
-//! The subxt client for a real node (GRILL Q1), generated from the spec-497 metadata checked in
+//! The subxt client for a real node (GRILL Q1), generated from the spec-498 metadata checked in
 //! under `metadata/`. Rows are read and written for mechanism 0, whose storage index is the
 //! netuid.
 
@@ -15,10 +15,10 @@ use crate::{
     Runtime, SubnetParams, row_lists,
 };
 
-#[subxt::subxt(runtime_metadata_path = "metadata/spec-497.scale")]
-pub mod spec497 {}
+#[subxt::subxt(runtime_metadata_path = "metadata/spec-498.scale")]
+pub mod spec498 {}
 
-use spec497::runtime_types::subtensor_runtime_common::{NetUid, NetUidStorageIndex};
+use spec498::runtime_types::subtensor_runtime_common::{NetUid, NetUidStorageIndex};
 
 /// The longest one public write may take, from its first storage read to its finalized outcome.
 /// Finality on subtensor takes seconds; minutes without it mean the node or the chain is stuck.
@@ -32,8 +32,12 @@ async fn with_deadline<T>(
     tokio::time::timeout(limit, future).await.unwrap_or(Err(ClientError::Unavailable))
 }
 
-/// The spec this client was generated for.
-pub const SPEC_VERSION: u32 = 497;
+/// The spec this client was generated for (finney since 4 Dec 2026).
+pub const SPEC_VERSION: u32 = 498;
+
+/// The specs a localnet may run under `chain_checks = "localnet"`: spec 497 (the DO test chain)
+/// has the same index and shape for everything the client uses (`tests/metadata.rs`).
+pub const LOCALNET_SPECS: [u32; 2] = [497, SPEC_VERSION];
 
 /// A connection to one node, signing as one hotkey.
 pub struct LiveChain {
@@ -95,8 +99,8 @@ impl LiveChain {
             .map_err(unavailable)?;
         let at = api.at_current_block().await.map_err(unavailable)?;
         let fits = match checks {
-            ChainChecks::Strict => spec497::is_codegen_valid_for(at.metadata_ref()),
-            ChainChecks::Localnet => at.spec_version() == SPEC_VERSION,
+            ChainChecks::Strict => spec498::is_codegen_valid_for(at.metadata_ref()),
+            ChainChecks::Localnet => LOCALNET_SPECS.contains(&at.spec_version()),
         };
         if !fits {
             return Err(ClientError::RuntimeMismatch { got: at.spec_version() });
@@ -182,7 +186,7 @@ where
 
 impl LiveChain {
     async fn neurons(&self, at: &AtBlock, n: Netuid) -> Result<Vec<Neuron>, ClientError> {
-        let api = spec497::storage().subtensor_module();
+        let api = spec498::storage().subtensor_module();
         let count = fetch(self.checks, at, api.subnetwork_n(), (netuid(n),)).await?;
         let permits = fetch(self.checks, at, api.validator_permit(), (netuid(n),)).await?;
         let mut neurons = Vec::with_capacity(usize::from(count).min(NEURONS_MAX));
@@ -223,16 +227,16 @@ impl LiveChain {
 
     /// The subnet's settings in one block's state.
     async fn params_in(&self, at: &AtBlock, n: Netuid) -> Result<SubnetParams, ClientError> {
-        let api = spec497::storage().subtensor_module();
+        let api = spec498::storage().subtensor_module();
         // Storage maps answer defaults for a subnet that does not exist (Codex pass 4).
         if !fetch(self.checks, at, api.networks_added(), (netuid(n),)).await? {
             return Err(ClientError::NoSubnet);
         }
         let mode = match fetch(self.checks, at, api.subnet_epoch_consensus(), (netuid(n),)).await? {
-            spec497::runtime_types::pallet_subtensor::pallet::EpochConsensus::Yuma => {
+            spec498::runtime_types::pallet_subtensor::pallet::EpochConsensus::Yuma => {
                 ConsensusMode::Yuma
             }
-            spec497::runtime_types::pallet_subtensor::pallet::EpochConsensus::Null => {
+            spec498::runtime_types::pallet_subtensor::pallet::EpochConsensus::Null => {
                 ConsensusMode::Null
             }
         };
@@ -271,14 +275,14 @@ impl LiveChain {
         round: u64,
     ) -> Result<Landed, ClientError> {
         let at = self.at().await?;
-        let api = spec497::storage().subtensor_module();
+        let api = spec498::storage().subtensor_module();
         let version = fetch(self.checks, &at, api.commit_reveal_weights_version(), ()).await?;
         let key = fetch(self.checks, &at, api.weights_version_key(), (netuid(n),)).await?;
         let plaintext = crate::reveal::payload(&self.hotkey(), row, key);
         let ciphertext = crate::reveal::encrypt(&plaintext, round)?;
         let commit =
-            spec497::runtime_types::bounded_collections::bounded_vec::BoundedVec(ciphertext);
-        let call = spec497::transactions().subtensor_module().commit_timelocked_weights(
+            spec498::runtime_types::bounded_collections::bounded_vec::BoundedVec(ciphertext);
+        let call = spec498::transactions().subtensor_module().commit_timelocked_weights(
             netuid(n),
             commit,
             round,
@@ -302,7 +306,7 @@ impl ChainClient for LiveChain {
 
     async fn head(&self) -> Result<Head, ClientError> {
         let at = self.at().await?;
-        let now = fetch(self.checks, &at, spec497::storage().timestamp().now(), ()).await?;
+        let now = fetch(self.checks, &at, spec498::storage().timestamp().now(), ()).await?;
         Ok(Head { block: Block::new(at.block_number()), timestamp_ms: now })
     }
 
@@ -318,7 +322,7 @@ impl ChainClient for LiveChain {
 
     async fn metagraph(&self, n: Netuid) -> Result<Metagraph, ClientError> {
         let at = self.at().await?;
-        let api = spec497::storage().subtensor_module();
+        let api = spec498::storage().subtensor_module();
         let owner = fetch(self.checks, &at, api.subnet_owner(), (netuid(n),)).await?;
         let neurons = self.neurons(&at, n).await?;
         Ok(Metagraph {
@@ -331,7 +335,7 @@ impl ChainClient for LiveChain {
 
     async fn weights(&self, n: Netuid, uid: Uid) -> Result<Vec<(Uid, u16)>, ClientError> {
         let at = self.at().await?;
-        let api = spec497::storage().subtensor_module();
+        let api = spec498::storage().subtensor_module();
         let row = fetch(self.checks, &at, api.weights(), (index(n), uid.get())).await?;
         let mut row: Vec<(Uid, u16)> =
             row.into_iter().filter(|(_, w)| *w > 0).map(|(u, w)| (Uid::new(u), w)).collect();
@@ -341,13 +345,13 @@ impl ChainClient for LiveChain {
 
     async fn pending_server_emission(&self, n: Netuid) -> Result<u64, ClientError> {
         let at = self.at().await?;
-        let api = spec497::storage().subtensor_module();
+        let api = spec498::storage().subtensor_module();
         Ok(fetch(self.checks, &at, api.pending_server_emission(), (netuid(n),)).await?.0)
     }
 
     async fn drand_round(&self) -> Result<u64, ClientError> {
         let at = self.at().await?;
-        fetch(self.checks, &at, spec497::storage().drand().last_stored_round(), ()).await
+        fetch(self.checks, &at, spec498::storage().drand().last_stored_round(), ()).await
     }
 
     async fn set_weights(&self, n: Netuid, row: &WeightRow) -> Result<Landed, ClientError> {
@@ -356,7 +360,7 @@ impl ChainClient for LiveChain {
             let params = self.subnet(n).await?;
             let (uids, weights) = row_lists(row);
             debug_assert_eq!(uids.len(), weights.len());
-            let call = spec497::transactions().subtensor_module().set_weights(
+            let call = spec498::transactions().subtensor_module().set_weights(
                 netuid(n),
                 uids,
                 weights,
@@ -369,7 +373,7 @@ impl ChainClient for LiveChain {
 
     async fn drand_round_at(&self, block: Block) -> Result<u64, ClientError> {
         let at = self.api.at_block(block.get()).await.map_err(unavailable)?;
-        fetch(self.checks, &at, spec497::storage().drand().last_stored_round(), ()).await
+        fetch(self.checks, &at, spec498::storage().drand().last_stored_round(), ()).await
     }
 
     async fn tip(&self) -> Result<Head, ClientError> {
@@ -378,13 +382,13 @@ impl ChainClient for LiveChain {
         let header = self.rpc.chain_get_header(None).await.map_err(unavailable)?;
         let number = header.ok_or(ClientError::Unavailable)?.number;
         let at = self.api.at_block(number).await.map_err(unavailable)?;
-        let now = fetch(self.checks, &at, spec497::storage().timestamp().now(), ()).await?;
+        let now = fetch(self.checks, &at, spec498::storage().timestamp().now(), ()).await?;
         Ok(Head { block: Block::new(at.block_number()), timestamp_ms: now })
     }
 
     async fn last_epoch_at(&self, n: Netuid, block: Block) -> Result<Block, ClientError> {
         let at = self.api.at_block(block.get()).await.map_err(unavailable)?;
-        let api = spec497::storage().subtensor_module();
+        let api = spec498::storage().subtensor_module();
         Ok(Block::new(
             fetch(self.checks, &at, api.last_mechansim_step_block(), (netuid(n),)).await?,
         ))
@@ -392,7 +396,7 @@ impl ChainClient for LiveChain {
 
     async fn timestamp_at(&self, block: Block) -> Result<u64, ClientError> {
         let at = self.api.at_block(block.get()).await.map_err(unavailable)?;
-        fetch(self.checks, &at, spec497::storage().timestamp().now(), ()).await
+        fetch(self.checks, &at, spec498::storage().timestamp().now(), ()).await
     }
 
     async fn commit_row(
@@ -407,7 +411,7 @@ impl ChainClient for LiveChain {
 
     async fn metagraph_at(&self, n: Netuid, block: Block) -> Result<Metagraph, ClientError> {
         let at = self.api.at_block(block.get()).await.map_err(unavailable)?;
-        let api = spec497::storage().subtensor_module();
+        let api = spec498::storage().subtensor_module();
         let owner = fetch(self.checks, &at, api.subnet_owner(), (netuid(n),)).await?;
         let neurons = self.neurons(&at, n).await?;
         Ok(Metagraph {
@@ -424,7 +428,7 @@ impl ChainClient for LiveChain {
         block: Block,
     ) -> Result<u64, ClientError> {
         let at = self.api.at_block(block.get()).await.map_err(unavailable)?;
-        let api = spec497::storage().subtensor_module();
+        let api = spec498::storage().subtensor_module();
         Ok(fetch(self.checks, &at, api.pending_server_emission(), (netuid(n),)).await?.0)
     }
 
@@ -435,14 +439,14 @@ impl ChainClient for LiveChain {
         block: Block,
     ) -> Result<u64, ClientError> {
         let at = self.api.at_block(block.get()).await.map_err(unavailable)?;
-        let api = spec497::storage().subtensor_module();
+        let api = spec498::storage().subtensor_module();
         let account = subxt::utils::AccountId32(*hotkey.public_key());
         Ok(fetch(self.checks, &at, api.total_hotkey_alpha(), (account, netuid(n))).await?.0)
     }
 
     async fn last_update(&self, n: Netuid, uid: Uid) -> Result<Block, ClientError> {
         let at = self.at().await?;
-        let api = spec497::storage().subtensor_module();
+        let api = spec498::storage().subtensor_module();
         let updates = fetch(self.checks, &at, api.last_update(), (index(n),)).await?;
         Ok(Block::new(updates.get(usize::from(uid.get())).copied().unwrap_or(0)))
     }
@@ -453,7 +457,7 @@ impl ChainClient for LiveChain {
         who: &Hotkey,
         block: Block,
     ) -> Result<Option<Vec<(Uid, u16)>>, ClientError> {
-        use spec497::subtensor_module::events::TimelockedWeightsRevealed;
+        use spec498::subtensor_module::events::TimelockedWeightsRevealed;
         let at = self.api.at_block(block.get()).await.map_err(unavailable)?;
         let events = at.events().fetch().await.map_err(unavailable)?;
         let ours = *who.public_key();
@@ -465,7 +469,7 @@ impl ChainClient for LiveChain {
         if !opened {
             return Ok(None);
         }
-        let graph = spec497::storage().subtensor_module();
+        let graph = spec498::storage().subtensor_module();
         let uid =
             fetch(self.checks, &at, graph.uids(), (netuid(n), subxt::utils::AccountId32(ours)))
                 .await?;

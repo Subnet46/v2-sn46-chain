@@ -3,10 +3,10 @@
 //! and storage entry the client uses has the same index and shape on both, so a localnet run under
 //! `chain_checks = "localnet"` (spec only, storage read without its hash) still fits.
 
-use sn46_chain::live::spec497;
+use sn46_chain::live::spec498;
 use subxt::Metadata;
 
-const FINNEY: &[u8] = include_bytes!("../metadata/spec-497.scale");
+const FINNEY: &[u8] = include_bytes!("../metadata/spec-498.scale");
 const LOCALNET: &[u8] = include_bytes!("fixtures/localnet-spec-497.scale");
 
 const CALLS: [&str; 2] = ["set_weights", "commit_timelocked_weights"];
@@ -40,13 +40,13 @@ fn decode(bytes: &[u8]) -> Metadata {
 
 #[test]
 fn strict_checks_pass_on_the_finney_metadata() {
-    assert!(spec497::is_codegen_valid_for(&decode(FINNEY)));
+    assert!(spec498::is_codegen_valid_for(&decode(FINNEY)));
 }
 
 #[test]
 fn strict_checks_refuse_the_localnet_metadata() {
     let localnet = decode(LOCALNET);
-    assert!(!spec497::is_codegen_valid_for(&localnet));
+    assert!(!spec498::is_codegen_valid_for(&localnet));
     let module = localnet.pallet_by_name("SubtensorModule").unwrap();
     assert!(module.call_variant_by_name("faucet").is_some(), "the fixture is the localnet build");
 }

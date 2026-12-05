@@ -6,7 +6,7 @@ network.
 
 - `ChainClient`: the narrow set of reads (runtime, head, subnet parameters, metagraph, weights,
   pending emission, drand round, all also at a past block) and writes (`set_weights`, `commit_row`).
-- `live::LiveChain`: the subxt client, generated from `metadata/spec-497.scale`; `check_runtime`
+- `live::LiveChain`: the subxt client, generated from `metadata/spec-498.scale`; `check_runtime`
   refuses a node whose runtime differs.
 - `fake::FakeChain`: an in-memory model of the rules observed on spec 497: the weights rate limit,
   who may write under null consensus, commit-reveal timing, and row expiry.
