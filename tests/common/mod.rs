@@ -3,6 +3,7 @@
 //! otherwise they print SKIPPED and pass.
 #![allow(dead_code)]
 
+use sn46_chain::ChainChecks;
 use sn46_chain::live::LiveChain;
 use sn46_types::ids::{Netuid, Uid};
 use subxt_signer::SecretUri;
@@ -50,6 +51,7 @@ impl Localnet {
         sn46_types::ids::Hotkey::from_public_key(self.keypair(name).public_key().0)
     }
     pub async fn client(&self, name: &str) -> LiveChain {
-        LiveChain::connect(&self.url, self.keypair(name)).await.unwrap()
+        // A local subtensor node is a localnet build: spec check only (metadata/README.md).
+        LiveChain::connect_with(&self.url, self.keypair(name), ChainChecks::Localnet).await.unwrap()
     }
 }

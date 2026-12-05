@@ -13,7 +13,7 @@ async fn the_live_client_reads_the_subnet_and_stores_a_row_and_the_burn_row() {
     let _one = common::ONE_AT_A_TIME.lock().await;
     let ours = net.client("validator").await;
     let runtime = ours.runtime().await.unwrap();
-    assert_eq!(runtime.spec_version, sn46_chain::live::SPEC_VERSION);
+    assert!(sn46_chain::live::LOCALNET_SPECS.contains(&runtime.spec_version));
     assert_eq!(check_runtime(runtime, ours.runtime().await.unwrap()), Ok(()));
 
     let params = ours.subnet(net.netuid).await.unwrap();
