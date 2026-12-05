@@ -10,7 +10,7 @@ const FINNEY: &[u8] = include_bytes!("../metadata/spec-498.scale");
 const LOCALNET: &[u8] = include_bytes!("fixtures/localnet-spec-497.scale");
 
 const CALLS: [&str; 2] = ["set_weights", "commit_timelocked_weights"];
-const SUBTENSOR_STORAGE: [&str; 20] = [
+const SUBTENSOR_STORAGE: [&str; 21] = [
     "ActivityCutoffFactorMilli",
     "CommitRevealWeightsEnabled",
     "CommitRevealWeightsVersion",
@@ -23,6 +23,7 @@ const SUBTENSOR_STORAGE: [&str; 20] = [
     "RevealPeriodEpochs",
     "SubnetEpochConsensus",
     "SubnetOwner",
+    "SubnetOwnerHotkey",
     "SubnetworkN",
     "Tempo",
     "TotalHotkeyAlpha",
@@ -32,6 +33,7 @@ const SUBTENSOR_STORAGE: [&str; 20] = [
     "WeightsSetRateLimit",
     "WeightsVersionKey",
 ];
+const EVENTS: [&str; 2] = ["IncentiveAlphaEmittedToMiners", "TimelockedWeightsRevealed"];
 const OTHER_STORAGE: [(&str, &str); 2] = [("Timestamp", "Now"), ("Drand", "LastStoredRound")];
 
 fn decode(bytes: &[u8]) -> Metadata {
@@ -71,6 +73,16 @@ fn what_the_client_uses_has_the_same_index_and_shape_on_both() {
             (f.call_variant_by_name(call).unwrap(), l.call_variant_by_name(call).unwrap());
         assert_eq!(fv.index, lv.index, "{call} index");
         assert_eq!(f.call_hash(call), l.call_hash(call), "{call} shape");
+    }
+    assert_eq!(f.event_index(), l.event_index());
+    for event in EVENTS {
+        // The variant's index and its fields' types, as the decoder reads them.
+        let shape = |m: &Metadata, p: &subxt::metadata::PalletMetadata<'_>| {
+            let v = p.event_variants().unwrap().iter().find(|v| v.name == event).unwrap();
+            let fields: Vec<_> = v.fields.iter().map(|x| m.type_hash(x.ty.id)).collect();
+            (v.index, fields)
+        };
+        assert_eq!(shape(&finney, &f), shape(&localnet, &l), "{event}");
     }
     let entries = SUBTENSOR_STORAGE.iter().map(|e| ("SubtensorModule", *e)).chain(OTHER_STORAGE);
     for (pallet, entry) in entries {
