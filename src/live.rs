@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use futures_util::{StreamExt, TryStreamExt};
 use sn46_types::epoch::{ConsensusMode, WeightRow};
 use sn46_types::ids::{Block, Coldkey, Hotkey, Netuid, Uid};
 use subxt::backend::LegacyBackend;
@@ -23,6 +24,10 @@ use spec498::runtime_types::subtensor_runtime_common::{NetUid, NetUidStorageInde
 /// Blocks behind the finalized head the main node is trusted to still hold state for (the finney
 /// entrypoint keeps about 256): older reads go to the archive node when one is configured.
 pub const RECENT_BLOCKS: u64 = 128;
+/// Neurons read at once in a metagraph read: 256 UIDs x 3 reads take ~1 s instead of ~2.5 min at
+/// the finney entrypoint's ~175 ms per request (same result, checked on finney 5 Dec), well under
+/// what a public node allows one client.
+const NEURON_READS_IN_FLIGHT: usize = 32;
 
 /// The longest one public write may take, from its first storage read to its finalized outcome.
 /// Finality on subtensor takes seconds; minutes without it mean the node or the chain is stuck.
@@ -243,19 +248,29 @@ impl LiveChain {
         let api = spec498::storage().subtensor_module();
         let count = fetch(self.checks, at, api.subnetwork_n(), (netuid(n),)).await?;
         let permits = fetch(self.checks, at, api.validator_permit(), (netuid(n),)).await?;
-        let mut neurons = Vec::with_capacity(usize::from(count).min(NEURONS_MAX));
-        for uid in 0..count.min(u16::try_from(NEURONS_MAX).unwrap_or(u16::MAX)) {
-            let hot = fetch(self.checks, at, api.keys(), (netuid(n), uid)).await?;
-            let cold = fetch(self.checks, at, api.owner(), (hot,)).await?;
-            let stake = fetch(self.checks, at, api.total_hotkey_alpha(), (hot, netuid(n))).await?;
-            neurons.push(Neuron {
-                uid: Uid::new(uid),
-                hotkey: Hotkey::from_public_key(hot.0),
-                coldkey: Coldkey::from_public_key(cold.0),
-                validator_permit: permits.get(usize::from(uid)).copied().unwrap_or(false),
-                stake_rao: stake.0,
-            });
-        }
+        let last = count.min(u16::try_from(NEURONS_MAX).unwrap_or(u16::MAX));
+        // NEURON_READS_IN_FLIGHT neurons at once, in UID order (`buffered` keeps the order); all
+        // from the one block `at`, so the result is the same as one at a time.
+        let neurons: Vec<Neuron> = futures_util::stream::iter(0..last)
+            .map(|uid| {
+                let (permits, api) = (&permits, &api);
+                async move {
+                    let hot = fetch(self.checks, at, api.keys(), (netuid(n), uid)).await?;
+                    let cold = fetch(self.checks, at, api.owner(), (hot,)).await?;
+                    let key = (hot, netuid(n));
+                    let stake = fetch(self.checks, at, api.total_hotkey_alpha(), key).await?;
+                    Ok::<_, ClientError>(Neuron {
+                        uid: Uid::new(uid),
+                        hotkey: Hotkey::from_public_key(hot.0),
+                        coldkey: Coldkey::from_public_key(cold.0),
+                        validator_permit: permits.get(usize::from(uid)).copied().unwrap_or(false),
+                        stake_rao: stake.0,
+                    })
+                }
+            })
+            .buffered(NEURON_READS_IN_FLIGHT)
+            .try_collect()
+            .await?;
         debug_assert!(neurons.is_sorted_by(|a, b| a.uid < b.uid));
         Ok(neurons)
     }
