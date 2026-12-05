@@ -522,6 +522,11 @@ impl HeadWatch {
             }
         }
     }
+
+    /// The highest finalized block seen so far, if any.
+    pub fn highest(&self) -> Option<u64> {
+        self.highest.map(|(block, _)| block)
+    }
 }
 
 /// How strictly the live client checks the node's metadata against the one it was generated for.

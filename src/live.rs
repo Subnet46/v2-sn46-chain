@@ -20,6 +20,10 @@ pub mod spec498 {}
 
 use spec498::runtime_types::subtensor_runtime_common::{NetUid, NetUidStorageIndex};
 
+/// Blocks behind the finalized head the main node is trusted to still hold state for (the finney
+/// entrypoint keeps about 256): older reads go to the archive node when one is configured.
+pub const RECENT_BLOCKS: u64 = 128;
+
 /// The longest one public write may take, from its first storage read to its finalized outcome.
 /// Finality on subtensor takes seconds; minutes without it mean the node or the chain is stuck.
 pub const FINALIZE_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
@@ -42,6 +46,8 @@ pub const LOCALNET_SPECS: [u32; 2] = [497, SPEC_VERSION];
 /// A connection to one node, signing as one hotkey.
 pub struct LiveChain {
     api: OnlineClient<SubstrateConfig>,
+    /// An archive node for reads at blocks the node above may have pruned (`with_archive`).
+    archive: Option<OnlineClient<SubstrateConfig>>,
     /// The same connection's legacy RPC, for the best header (`chain_getHeader`).
     rpc: subxt::rpcs::LegacyRpcMethods<subxt::config::RpcConfigFor<SubstrateConfig>>,
     signer: Keypair,
@@ -105,8 +111,50 @@ impl LiveChain {
         if !fits {
             return Err(ClientError::RuntimeMismatch { got: at.spec_version() });
         }
-        let head_watch = std::sync::Mutex::new(HeadWatch::default());
-        Ok(Self { api, rpc, signer, checks, head_watch })
+        // The head is known from the start: a client whose first read is historical (the auditor)
+        // routes it by age too (Codex wave-1 review).
+        let mut watch = HeadWatch::default();
+        watch.observe(at.block_number(), std::time::Instant::now())?;
+        let head_watch = std::sync::Mutex::new(watch);
+        Ok(Self { api, archive: None, rpc, signer, checks, head_watch })
+    }
+
+    /// Reads at blocks more than `RECENT_BLOCKS` behind the finalized head go to the archive node
+    /// at `url` (checked like the main node): the finney entrypoint serves state only about 256
+    /// blocks back, and a restart or a slow settlement needs older state (release review P0-2).
+    pub async fn with_archive(mut self, url: &str) -> Result<Self, ClientError> {
+        let client = subxt::rpcs::RpcClient::from_insecure_url(url).await.map_err(unavailable)?;
+        let api = OnlineClient::<SubstrateConfig>::from_backend(Arc::new(backend(client)))
+            .await
+            .map_err(unavailable)?;
+        let at = api.at_current_block().await.map_err(unavailable)?;
+        let fits = match self.checks {
+            ChainChecks::Strict => spec498::is_codegen_valid_for(at.metadata_ref()),
+            ChainChecks::Localnet => LOCALNET_SPECS.contains(&at.spec_version()),
+        };
+        if !fits {
+            return Err(ClientError::RuntimeMismatch { got: at.spec_version() });
+        }
+        // Compatible metadata is not the same chain: block numbers must mean the same blocks.
+        if api.genesis_hash() != self.api.genesis_hash() {
+            return Err(ClientError::Decode("the archive node serves another chain"));
+        }
+        self.archive = Some(api);
+        Ok(self)
+    }
+
+    /// The client for a read at `block`: the archive when there is one and `block` is old.
+    fn reader(&self, block: u64) -> &OnlineClient<SubstrateConfig> {
+        let head = self
+            .head_watch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .highest()
+            .unwrap_or(0);
+        match &self.archive {
+            Some(archive) if block.saturating_add(RECENT_BLOCKS) < head => archive,
+            _ => &self.api,
+        }
     }
 
     /// The finalized block, refused as `Unavailable` once it has stayed one block for longer than
@@ -329,7 +377,7 @@ impl ChainClient for LiveChain {
     }
 
     async fn subnet_at(&self, n: Netuid, block: Block) -> Result<SubnetParams, ClientError> {
-        let at = self.api.at_block(block.get()).await.map_err(unavailable)?;
+        let at = self.reader(block.get()).at_block(block.get()).await.map_err(unavailable)?;
         self.params_in(&at, n).await
     }
 
@@ -387,7 +435,7 @@ impl ChainClient for LiveChain {
     }
 
     async fn drand_round_at(&self, block: Block) -> Result<u64, ClientError> {
-        let at = self.api.at_block(block.get()).await.map_err(unavailable)?;
+        let at = self.reader(block.get()).at_block(block.get()).await.map_err(unavailable)?;
         fetch(self.checks, &at, spec498::storage().drand().last_stored_round(), ()).await
     }
 
@@ -402,7 +450,7 @@ impl ChainClient for LiveChain {
     }
 
     async fn last_epoch_at(&self, n: Netuid, block: Block) -> Result<Block, ClientError> {
-        let at = self.api.at_block(block.get()).await.map_err(unavailable)?;
+        let at = self.reader(block.get()).at_block(block.get()).await.map_err(unavailable)?;
         let api = spec498::storage().subtensor_module();
         Ok(Block::new(
             fetch(self.checks, &at, api.last_mechansim_step_block(), (netuid(n),)).await?,
@@ -410,7 +458,7 @@ impl ChainClient for LiveChain {
     }
 
     async fn timestamp_at(&self, block: Block) -> Result<u64, ClientError> {
-        let at = self.api.at_block(block.get()).await.map_err(unavailable)?;
+        let at = self.reader(block.get()).at_block(block.get()).await.map_err(unavailable)?;
         fetch(self.checks, &at, spec498::storage().timestamp().now(), ()).await
     }
 
@@ -425,7 +473,7 @@ impl ChainClient for LiveChain {
     }
 
     async fn metagraph_at(&self, n: Netuid, block: Block) -> Result<Metagraph, ClientError> {
-        let at = self.api.at_block(block.get()).await.map_err(unavailable)?;
+        let at = self.reader(block.get()).at_block(block.get()).await.map_err(unavailable)?;
         let api = spec498::storage().subtensor_module();
         let owner = fetch(self.checks, &at, api.subnet_owner(), (netuid(n),)).await?;
         let owner_hotkey = self.owner_hotkey(&at, n).await?;
@@ -444,7 +492,7 @@ impl ChainClient for LiveChain {
         n: Netuid,
         block: Block,
     ) -> Result<u64, ClientError> {
-        let at = self.api.at_block(block.get()).await.map_err(unavailable)?;
+        let at = self.reader(block.get()).at_block(block.get()).await.map_err(unavailable)?;
         let api = spec498::storage().subtensor_module();
         Ok(fetch(self.checks, &at, api.pending_server_emission(), (netuid(n),)).await?.0)
     }
@@ -455,7 +503,7 @@ impl ChainClient for LiveChain {
         uid: Uid,
         block: Block,
     ) -> Result<Vec<(Uid, u16)>, ClientError> {
-        let at = self.api.at_block(block.get()).await.map_err(unavailable)?;
+        let at = self.reader(block.get()).at_block(block.get()).await.map_err(unavailable)?;
         let api = spec498::storage().subtensor_module();
         let row = fetch(self.checks, &at, api.weights(), (index(n), uid.get())).await?;
         let mut row: Vec<(Uid, u16)> =
@@ -470,7 +518,7 @@ impl ChainClient for LiveChain {
         block: Block,
     ) -> Result<Option<Vec<u64>>, ClientError> {
         use spec498::subtensor_module::events::IncentiveAlphaEmittedToMiners;
-        let at = self.api.at_block(block.get()).await.map_err(unavailable)?;
+        let at = self.reader(block.get()).at_block(block.get()).await.map_err(unavailable)?;
         let events = at.events().fetch().await.map_err(unavailable)?;
         let mut found = None;
         for event in events.find::<IncentiveAlphaEmittedToMiners>() {
@@ -492,7 +540,7 @@ impl ChainClient for LiveChain {
         hotkey: &Hotkey,
         block: Block,
     ) -> Result<u64, ClientError> {
-        let at = self.api.at_block(block.get()).await.map_err(unavailable)?;
+        let at = self.reader(block.get()).at_block(block.get()).await.map_err(unavailable)?;
         let api = spec498::storage().subtensor_module();
         let account = subxt::utils::AccountId32(*hotkey.public_key());
         Ok(fetch(self.checks, &at, api.total_hotkey_alpha(), (account, netuid(n))).await?.0)
@@ -525,7 +573,7 @@ impl ChainClient for LiveChain {
         block: Block,
     ) -> Result<Option<Vec<(Uid, u16)>>, ClientError> {
         use spec498::subtensor_module::events::TimelockedWeightsRevealed;
-        let at = self.api.at_block(block.get()).await.map_err(unavailable)?;
+        let at = self.reader(block.get()).at_block(block.get()).await.map_err(unavailable)?;
         let events = at.events().fetch().await.map_err(unavailable)?;
         let ours = *who.public_key();
         let mut opened = false;
