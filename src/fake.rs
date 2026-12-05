@@ -92,6 +92,10 @@ struct State {
     /// Opened commits waiting for their reveal block, as (block, commit).
     due_reveals: Vec<(u64, Commit)>,
     available: bool,
+    /// Finney (5 Dec): a write inside the rate limit fails as an outage, not `TooFast`.
+    unclean_rate_limit: bool,
+    /// The next this many writes land but answer `Unavailable` (a lost finalization watch).
+    lost_outcomes: u32,
 }
 
 /// The shared chain; make a client per signing hotkey with [`FakeChain::client`].
@@ -154,6 +158,8 @@ impl FakeChain {
             reveal_lag: 0,
             due_reveals: Vec::new(),
             available: true,
+            unclean_rate_limit: false,
+            lost_outcomes: 0,
         };
         Self { state: Arc::new(Mutex::new(state)) }
     }
@@ -212,6 +218,14 @@ impl FakeChain {
     }
     pub fn set_available(&self, available: bool) {
         lock(&self.state).available = available;
+    }
+    /// A write inside the rate limit answers `Unavailable` instead of `TooFast`, as finney did.
+    pub fn set_unclean_rate_limit(&self, unclean: bool) {
+        lock(&self.state).unclean_rate_limit = unclean;
+    }
+    /// The next `writes` plain writes land, then answer `Unavailable`.
+    pub fn lose_write_outcomes(&self, writes: u32) {
+        lock(&self.state).lost_outcomes = writes;
     }
     /// The runtime the node reports (to test the start-up check).
     pub fn set_runtime(&self, runtime: Runtime) {
@@ -550,7 +564,12 @@ impl ChainClient for FakeClient {
         if s.params.commit_reveal {
             return Err(ClientError::Refused(Refusal::NotPermitted));
         }
-        Self::admit(&s, uid)?;
+        match Self::admit(&s, uid) {
+            Err(ClientError::Refused(Refusal::TooFast)) if s.unclean_rate_limit => {
+                return Err(ClientError::Unavailable);
+            }
+            other => other?,
+        }
         if !registered(&s, &row.stored()) {
             let name = "SubtensorModule.UidVecContainInvalidOne".to_owned();
             return Err(ClientError::Refused(Refusal::Module(name)));
@@ -561,6 +580,10 @@ impl ChainClient for FakeClient {
         store_row(&mut s, uid, row.stored(), block);
         s.last_update.insert(uid, block);
         s.events.entry(block).or_default().push(Event::WeightsSet { uid });
+        if s.lost_outcomes > 0 {
+            s.lost_outcomes = s.lost_outcomes.saturating_sub(1);
+            return Err(ClientError::Unavailable);
+        }
         Ok(Landed { block: Block::new(block) })
     }
     async fn drand_round_at(&self, block: Block) -> Result<u64, ClientError> {
