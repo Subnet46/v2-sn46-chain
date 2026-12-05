@@ -96,6 +96,9 @@ struct State {
     unclean_rate_limit: bool,
     /// The next this many writes land but answer `Unavailable` (a lost finalization watch).
     lost_outcomes: u32,
+    /// The next this many head reads of `Weights` answer from a node one write behind (finney's
+    /// load-balanced entrypoint, 5 Dec): the row before the last write.
+    stale_weight_reads: u32,
 }
 
 /// The shared chain; make a client per signing hotkey with [`FakeChain::client`].
@@ -160,6 +163,7 @@ impl FakeChain {
             available: true,
             unclean_rate_limit: false,
             lost_outcomes: 0,
+            stale_weight_reads: 0,
         };
         Self { state: Arc::new(Mutex::new(state)) }
     }
@@ -226,6 +230,10 @@ impl FakeChain {
     /// The next `writes` plain writes land, then answer `Unavailable`.
     pub fn lose_write_outcomes(&self, writes: u32) {
         lock(&self.state).lost_outcomes = writes;
+    }
+    /// The next `reads` head reads of `Weights` answer the row before the last write.
+    pub fn stale_weight_reads(&self, reads: u32) {
+        lock(&self.state).stale_weight_reads = reads;
     }
     /// The runtime the node reports (to test the start-up check).
     pub fn set_runtime(&self, runtime: Runtime) {
@@ -533,12 +541,20 @@ impl ChainClient for FakeClient {
         })
     }
     async fn weights(&self, netuid: Netuid, uid: Uid) -> Result<Vec<(Uid, u16)>, ClientError> {
-        self.read(|s| {
-            if netuid != s.params.netuid {
-                return Err(ClientError::NoSubnet);
-            }
-            Ok(s.weights.get(&uid).cloned().unwrap_or_default())
-        })
+        let mut s = lock(&self.state);
+        if !s.available {
+            return Err(ClientError::Unavailable);
+        }
+        if netuid != s.params.netuid {
+            return Err(ClientError::NoSubnet);
+        }
+        if s.stale_weight_reads > 0 {
+            s.stale_weight_reads = s.stale_weight_reads.saturating_sub(1);
+            let history = s.rows.get(&uid).map_or(&[][..], Vec::as_slice);
+            let before = history.len().checked_sub(2).and_then(|i| history.get(i));
+            return Ok(before.map(|(_, row)| row.clone()).unwrap_or_default());
+        }
+        Ok(s.weights.get(&uid).cloned().unwrap_or_default())
     }
     async fn pending_server_emission(&self, netuid: Netuid) -> Result<u64, ClientError> {
         self.read(|s| {

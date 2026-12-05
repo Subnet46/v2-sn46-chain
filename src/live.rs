@@ -24,10 +24,57 @@ use spec498::runtime_types::subtensor_runtime_common::{NetUid, NetUidStorageInde
 /// Blocks behind the finalized head the main node is trusted to still hold state for (the finney
 /// entrypoint keeps about 256): older reads go to the archive node when one is configured.
 pub const RECENT_BLOCKS: u64 = 128;
-/// Neurons read at once in a metagraph read: 256 UIDs x 3 reads take ~1 s instead of ~2.5 min at
-/// the finney entrypoint's ~175 ms per request (same result, checked on finney 5 Dec), well under
-/// what a public node allows one client.
-const NEURON_READS_IN_FLIGHT: usize = 32;
+/// Neurons read at once in a metagraph read: 256 UIDs x 3 reads take seconds instead of ~2.5 min
+/// at the finney entrypoint's ~175 ms per request (same result, checked on finney 5 Dec). Each
+/// read still spends the node's work budget for this client (`WORK_LIMIT_TEXT`).
+const NEURON_READS_IN_FLIGHT: usize = 16;
+
+/// The public finney nodes give a client a budget of RPC work and refuse past it with
+/// "RPC work limit exceeded" (-32004; control, 5 Dec, once its watchdog read a whole metagraph
+/// every check). Such a request is sent again after 1, 2, 4 and 8 s before it fails.
+const WORK_LIMIT_TEXT: &str = "RPC work limit exceeded";
+const WORK_LIMIT_RETRIES: u32 = 4;
+const WORK_LIMIT_FIRST_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The node's RPC client, its requests sent again while the node answers that our work budget is
+/// spent. Subscriptions pass through.
+struct WorkLimitRetry(subxt::rpcs::RpcClient);
+
+impl subxt::rpcs::client::RpcClientT for WorkLimitRetry {
+    fn request_raw<'a>(
+        &'a self,
+        method: &'a str,
+        params: Option<Box<subxt::rpcs::client::RawValue>>,
+    ) -> subxt::rpcs::client::RawRpcFuture<'a, Box<subxt::rpcs::client::RawValue>> {
+        Box::pin(async move {
+            let mut pause = WORK_LIMIT_FIRST_PAUSE;
+            for _ in 0..WORK_LIMIT_RETRIES {
+                match self.0.request_raw(method, params.clone()).await {
+                    Err(e) if e.to_string().contains(WORK_LIMIT_TEXT) => {
+                        tokio::time::sleep(pause).await;
+                        pause = pause.saturating_mul(2);
+                    }
+                    done => return done,
+                }
+            }
+            self.0.request_raw(method, params).await
+        })
+    }
+
+    fn subscribe_raw<'a>(
+        &'a self,
+        sub: &'a str,
+        params: Option<Box<subxt::rpcs::client::RawValue>>,
+        unsub: &'a str,
+    ) -> subxt::rpcs::client::RawRpcFuture<'a, subxt::rpcs::client::RawRpcSubscription> {
+        self.0.subscribe_raw(sub, params, unsub)
+    }
+}
+
+async fn connect_rpc(url: &str) -> Result<subxt::rpcs::RpcClient, ClientError> {
+    let client = subxt::rpcs::RpcClient::from_insecure_url(url).await.map_err(unavailable)?;
+    Ok(subxt::rpcs::RpcClient::new(WorkLimitRetry(client)))
+}
 
 /// The longest one public write may take, from its first storage read to its finalized outcome.
 /// Finality on subtensor takes seconds; minutes without it mean the node or the chain is stuck.
@@ -103,7 +150,7 @@ impl LiveChain {
         if !checks.allowed() {
             return Err(ClientError::ChecksNotAllowed);
         }
-        let client = subxt::rpcs::RpcClient::from_insecure_url(url).await.map_err(unavailable)?;
+        let client = connect_rpc(url).await?;
         let rpc = subxt::rpcs::LegacyRpcMethods::new(client.clone());
         let api = OnlineClient::<SubstrateConfig>::from_backend(Arc::new(backend(client)))
             .await
@@ -128,7 +175,7 @@ impl LiveChain {
     /// at `url` (checked like the main node): the finney entrypoint serves state only about 256
     /// blocks back, and a restart or a slow settlement needs older state (release review P0-2).
     pub async fn with_archive(mut self, url: &str) -> Result<Self, ClientError> {
-        let client = subxt::rpcs::RpcClient::from_insecure_url(url).await.map_err(unavailable)?;
+        let client = connect_rpc(url).await?;
         let api = OnlineClient::<SubstrateConfig>::from_backend(Arc::new(backend(client)))
             .await
             .map_err(unavailable)?;
