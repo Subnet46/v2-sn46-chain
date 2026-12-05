@@ -5,10 +5,11 @@ behind one trait with two implementations. Every call names a node by URL; nothi
 network.
 
 - `ChainClient`: the narrow set of reads (runtime, head, subnet parameters, metagraph, weights,
-  pending emission, drand round, all also at a past block) and writes (`set_weights`, `commit_row`).
-- `live::LiveChain`: the subxt client, generated from `metadata/spec-497.scale`; `check_runtime`
+  pending emission, the miners' emission of an epoch, drand round, all also at a past block) and writes (`set_weights`, `commit_row`).
+- `live::LiveChain`: the subxt client, generated from `metadata/spec-498.scale`; `check_runtime`
   refuses a node whose runtime differs.
-- `fake::FakeChain`: an in-memory model of the rules observed on spec 497: the weights rate limit,
+- `fake::FakeChain`: an in-memory model of the rules observed on spec 497: the pool split by prefix
+  floors and stake dividends paid to staked UIDs, the weights rate limit,
   who may write under null consensus, commit-reveal timing, and row expiry.
 - `reveal`: commit-reveal v4: a row encrypted to a future drand round (`choose_round`, `encrypt`).
 - Helpers: `next_boundary`, `blocks_to_boundary`, `activity_cutoff_blocks`, `row_lists`.

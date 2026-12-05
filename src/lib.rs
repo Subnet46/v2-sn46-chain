@@ -88,6 +88,9 @@ pub struct Metagraph {
     pub netuid: Netuid,
     pub block: Block,
     pub owner_coldkey: Coldkey,
+    /// `SubnetOwnerHotkey`: the one hotkey whose weight on its own UID the chain keeps (and, being
+    /// the owner's, burns). `None` when unset.
+    pub owner_hotkey: Option<Hotkey>,
     /// Sorted by UID, at most [`NEURONS_MAX`].
     pub neurons: Vec<Neuron>,
 }
@@ -97,6 +100,11 @@ impl Metagraph {
         debug_assert!(self.neurons.is_sorted_by(|a, b| a.uid < b.uid), "search needs order");
         let at = self.neurons.binary_search_by_key(&uid, |n| n.uid).ok()?;
         self.neurons.get(at)
+    }
+    /// Whether `hotkey` is the subnet owner's hotkey: only then may its row put the burn on its
+    /// own UID (the chain keeps the owner's self-weight and burns it, experiment B; v1 burns so).
+    pub fn is_owner_hotkey(&self, hotkey: &Hotkey) -> bool {
+        self.owner_hotkey.as_ref() == Some(hotkey)
     }
     pub fn uid_of(&self, hotkey: &Hotkey) -> Option<Uid> {
         self.neurons.iter().find(|n| n.hotkey == *hotkey).map(|n| n.uid)
@@ -254,8 +262,27 @@ pub trait ChainClient: Send + Sync {
         netuid: Netuid,
         block: Block,
     ) -> impl Future<Output = Result<u64, ClientError>> + Send;
-    /// `TotalHotkeyAlpha[hotkey, netuid]` as of `block`, in rao. What an epoch credited a miner is
-    /// its change across the epoch block (experiment B).
+    /// `Weights[netuid, uid]` as of `block`: the row as stored then, every non-zero entry sorted
+    /// by UID. The epoch at block `b` pays by the row stored at `b - 1` (its coinbase runs before
+    /// the block's extrinsics), or by the row a reveal in `b` stored.
+    fn weights_at(
+        &self,
+        netuid: Netuid,
+        uid: Uid,
+        block: Block,
+    ) -> impl Future<Output = Result<Vec<(Uid, u16)>, ClientError>> + Send;
+    /// What the epoch run in `block` paid each UID as miner incentive, UID-indexed: the
+    /// `IncentiveAlphaEmittedToMiners` event of mechanism 0 (whose storage index is the netuid).
+    /// Its sum is the whole miners' pool the epoch distributed, the epoch block's own accrual
+    /// included (which `PendingServerEmission` one block earlier misses). `None` when no epoch of
+    /// the subnet ran in `block`.
+    fn miner_emission_at(
+        &self,
+        netuid: Netuid,
+        block: Block,
+    ) -> impl Future<Output = Result<Option<Vec<u64>>, ClientError>> + Send;
+    /// `TotalHotkeyAlpha[hotkey, netuid]` as of `block`, in rao. Not what an epoch credited a
+    /// miner: its change also holds stake dividends and moved stake (issue 14).
     fn hotkey_alpha_at(
         &self,
         netuid: Netuid,
@@ -430,6 +457,39 @@ pub fn row_lists(row: &WeightRow) -> (Vec<u16>, Vec<u16>) {
     let stored = row.stored();
     debug_assert!(!stored.is_empty(), "a row is never empty");
     stored.iter().map(|(uid, weight)| (uid.get(), *weight)).unzip()
+}
+
+/// The longest the finalized head may stay on one block before the client calls the node lost:
+/// seven and a half 12-second blocks. Finney finalizes every block or two; a head that stands still
+/// longer is a stuck node or subscription, never a quiet chain, and a lost connection is made anew
+/// by the caller (the signer after a few outages, control's chain watch at once).
+pub const HEAD_STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Whether the finalized head still moves: what the live client checks on every read, so a head
+/// stuck on one block (2 Dec: control re-read one block for 52 minutes) becomes `Unavailable`
+/// within `HEAD_STALL_LIMIT` instead of a stale answer.
+#[derive(Debug, Default)]
+pub struct HeadWatch {
+    /// The highest finalized block seen and when it was first seen.
+    highest: Option<(u64, std::time::Instant)>,
+}
+
+impl HeadWatch {
+    /// Records a finalized `block` read at `now`. `Unavailable` when no higher block than the
+    /// highest seen has come for longer than `HEAD_STALL_LIMIT`. A lower block (another node
+    /// behind a load balancer) does not move the watch.
+    pub fn observe(&mut self, block: u64, now: std::time::Instant) -> Result<(), ClientError> {
+        match self.highest {
+            Some((highest, since)) if block <= highest => {
+                let still = now.saturating_duration_since(since);
+                if still > HEAD_STALL_LIMIT { Err(ClientError::Unavailable) } else { Ok(()) }
+            }
+            _ => {
+                self.highest = Some((block, now));
+                Ok(())
+            }
+        }
+    }
 }
 
 /// How strictly the live client checks the node's metadata against the one it was generated for.
