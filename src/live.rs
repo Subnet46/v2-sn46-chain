@@ -498,6 +498,19 @@ impl ChainClient for LiveChain {
         Ok(fetch(self.checks, &at, api.total_hotkey_alpha(), (account, netuid(n))).await?.0)
     }
 
+    async fn last_update_at(
+        &self,
+        n: Netuid,
+        uid: Uid,
+        block: Block,
+    ) -> Result<Block, ClientError> {
+        // The tip only: recent, the main node holds it.
+        let at = self.api.at_block(block.get()).await.map_err(unavailable)?;
+        let api = spec498::storage().subtensor_module();
+        let updates = fetch(self.checks, &at, api.last_update(), (index(n),)).await?;
+        Ok(Block::new(updates.get(usize::from(uid.get())).copied().unwrap_or(0)))
+    }
+
     async fn last_update(&self, n: Netuid, uid: Uid) -> Result<Block, ClientError> {
         let at = self.at().await?;
         let api = spec498::storage().subtensor_module();

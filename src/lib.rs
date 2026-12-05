@@ -296,6 +296,17 @@ pub trait ChainClient: Send + Sync {
         netuid: Netuid,
         uid: Uid,
     ) -> impl Future<Output = Result<Block, ClientError>> + Send;
+    /// `LastUpdate[netuid][uid]` as of `block` (the tip, for the rate limit: a write included but
+    /// not yet finalized already counts there). Clients without block reads answer the latest.
+    fn last_update_at(
+        &self,
+        netuid: Netuid,
+        uid: Uid,
+        block: Block,
+    ) -> impl Future<Output = Result<Block, ClientError>> + Send {
+        let _ = block;
+        self.last_update(netuid, uid)
+    }
     /// When the block opened a commit of `who` (`TimelockedWeightsRevealed`), the row stored for
     /// it at the end of that block; `None` when it opened none.
     fn revealed_row_at(
@@ -324,6 +335,27 @@ pub const DEFERRAL_LIMIT_BLOCKS: u64 = 256;
 /// The most epochs walked back to find the first one after a boundary (`DEFERRAL_LIMIT_BLOCKS`
 /// spans at most this many epochs of the shortest tempo the owner may set, 360, plus one).
 const EPOCH_WALK_MAX: u32 = 4;
+
+/// `Refused(TooFast)` while `uid`'s last row is younger than the subnet's weights rate limit at
+/// the chain tip, read before any write: a submission inside the limit is not reliably refused by
+/// the node (on finney, 5 Dec, it never came back as "Custom error"), and a write that may or may
+/// not have landed costs the signer its next row (`campaigns/release-review-20261205/
+/// signer-stall.md`).
+pub async fn rate_limit_open<C: ChainClient>(
+    chain: &C,
+    netuid: Netuid,
+    uid: Uid,
+) -> Result<(), ClientError> {
+    // Both at the tip: the runtime judges a write against the best block, where a write included
+    // but not yet finalized already counts (Codex wave-1 review).
+    let tip = chain.tip().await?;
+    let limit = chain.subnet_at(netuid, tip.block).await?.weights_rate_limit;
+    let last = chain.last_update_at(netuid, uid, tip.block).await?;
+    if last.get() > 0 && tip.block.get().saturating_sub(last.get()) < limit {
+        return Err(ClientError::Refused(Refusal::TooFast));
+    }
+    Ok(())
+}
 
 /// Commit `row` for the next epoch boundary, with the round chosen from the chain's own clock
 /// (`reveal::choose_round`). `TooLateToCommit` when the boundary is too close: commit after it.

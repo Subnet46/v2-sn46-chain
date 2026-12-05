@@ -2,7 +2,10 @@
 //! leader, a missing reveal, the metadata check, and the Yuma expiry).
 
 use sn46_chain::fake::{Event, FakeChain, FakeSubnet};
-use sn46_chain::{ChainClient, ClientError, Neuron, Refusal, Runtime, SubnetParams, check_runtime};
+use sn46_chain::{
+    ChainClient, ClientError, Neuron, Refusal, Runtime, SubnetParams, check_runtime,
+    rate_limit_open,
+};
 use sn46_types::epoch::{ConsensusMode, WeightRow};
 use sn46_types::ids::{Block, Coldkey, Hotkey, Netuid, Uid};
 
@@ -67,6 +70,23 @@ async fn a_second_row_inside_the_rate_limit_is_refused_with_custom_error_6() {
     fake.advance(1);
     assert!(ours.set_weights(NETUID, &row(ConsensusMode::Yuma)).await.is_ok());
     assert_eq!(Refusal::from_custom(6), Refusal::TooFast);
+}
+
+#[tokio::test]
+async fn the_rate_limit_is_read_before_a_write_so_none_is_sent_inside_it() {
+    // Release review P0 (5 Dec): on finney a write inside the limit hung or failed without
+    // "Custom error: 6"; the signer must learn TooFast without submitting.
+    let fake = chain(ConsensusMode::Yuma, false);
+    fake.set_rate_limit(100);
+    let ours = fake.client(hot(2));
+    assert_eq!(rate_limit_open(&ours, NETUID, Uid::new(1)).await, Ok(()), "never wrote: open");
+    ours.set_weights(NETUID, &row(ConsensusMode::Yuma)).await.unwrap();
+    fake.advance(99);
+    let shut = rate_limit_open(&ours, NETUID, Uid::new(1)).await;
+    assert_eq!(shut, Err(ClientError::Refused(Refusal::TooFast)));
+    fake.advance(1);
+    assert_eq!(rate_limit_open(&ours, NETUID, Uid::new(1)).await, Ok(()));
+    assert!(ours.set_weights(NETUID, &row(ConsensusMode::Yuma)).await.is_ok());
 }
 
 #[tokio::test]
