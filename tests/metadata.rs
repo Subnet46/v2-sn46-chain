@@ -10,16 +10,18 @@ const FINNEY: &[u8] = include_bytes!("../metadata/spec-498.scale");
 const LOCALNET: &[u8] = include_bytes!("fixtures/localnet-spec-497.scale");
 
 const CALLS: [&str; 2] = ["set_weights", "commit_timelocked_weights"];
-const SUBTENSOR_STORAGE: [&str; 21] = [
+const SUBTENSOR_STORAGE: [&str; 23] = [
     "ActivityCutoffFactorMilli",
     "CommitRevealWeightsEnabled",
     "CommitRevealWeightsVersion",
+    "GammaSpent",
     "Keys",
     "LastMechansimStepBlock",
     "LastUpdate",
     "NetworksAdded",
     "Owner",
     "PendingServerEmission",
+    "RegisteredSubnetCounter",
     "RevealPeriodEpochs",
     "SubnetEpochConsensus",
     "SubnetOwner",

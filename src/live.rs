@@ -12,8 +12,8 @@ use subxt::{OnlineClient, SubstrateConfig};
 use subxt_signer::sr25519::Keypair;
 
 use crate::{
-    ChainChecks, ChainClient, ClientError, Head, HeadWatch, Landed, Metagraph, NEURONS_MAX, Neuron,
-    Refusal, Runtime, SubnetParams, row_lists,
+    ChainChecks, ChainClient, ClientError, GAMMA_SPENDERS_MAX, GammaReads, Head, HeadWatch, Landed,
+    Metagraph, NEURONS_MAX, Neuron, Refusal, Runtime, SubnetParams, row_lists,
 };
 
 #[subxt::subxt(runtime_metadata_path = "metadata/spec-498.scale")]
@@ -655,6 +655,48 @@ impl ChainClient for LiveChain {
             row.into_iter().filter(|(_, w)| *w > 0).map(|(u, w)| (Uid::new(u), w)).collect();
         row.sort_unstable_by_key(|(u, _)| *u);
         Ok(Some(row))
+    }
+}
+
+impl GammaReads for LiveChain {
+    async fn gamma_spent_at(
+        &self,
+        n: Netuid,
+        service: &Hotkey,
+        block: Block,
+    ) -> Result<Vec<(Hotkey, u64)>, ClientError> {
+        let at = self.reader(block.get()).at_block(block.get()).await.map_err(unavailable)?;
+        let address = spec498::storage().subtensor_module().gamma_spent();
+        let address = match self.checks {
+            ChainChecks::Strict => address,
+            ChainChecks::Localnet => address.unvalidated(),
+        };
+        let entry =
+            at.storage().entry(address).map_err(|_| ClientError::Decode("storage entry"))?;
+        let prefix = (netuid(n), subxt::utils::AccountId32(*service.public_key()));
+        let mut entries = entry.iter(prefix).await.map_err(unavailable)?;
+        let mut spent = Vec::new();
+        while let Some(pair) = entries.next().await {
+            let pair = pair.map_err(unavailable)?;
+            if spent.len() >= GAMMA_SPENDERS_MAX {
+                return Err(ClientError::Decode("more gamma spenders than GAMMA_SPENDERS_MAX"));
+            }
+            let key = pair.key().map_err(|_| ClientError::Decode("gamma key"))?;
+            let spender = key
+                .part(2)
+                .and_then(|part| part.decode_as::<subxt::utils::AccountId32>().ok().flatten())
+                .ok_or(ClientError::Decode("gamma spender"))?;
+            let total = pair.value().decode().map_err(|_| ClientError::Decode("gamma total"))?;
+            spent.push((Hotkey::from_public_key(spender.0), total.0));
+        }
+        spent.sort_unstable_by(|a, b| a.0.public_key().cmp(b.0.public_key()));
+        Ok(spent)
+    }
+
+    async fn subnet_counter_at(&self, n: Netuid, block: Block) -> Result<u64, ClientError> {
+        let at = self.reader(block.get()).at_block(block.get()).await.map_err(unavailable)?;
+        let api = spec498::storage().subtensor_module();
+        fetch(self.checks, &at, api.registered_subnet_counter(), (netuid(n),)).await
     }
 }
 

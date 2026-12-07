@@ -32,6 +32,9 @@ pub const CUSTOM_TOO_FAST: u8 = 6;
 pub const CUSTOM_NOT_PERMITTED: u8 = 255;
 /// The most neurons one subnet holds (the chain's `MaxAllowedUids` bound).
 pub const NEURONS_MAX: usize = 4_096;
+/// The most hotkeys `gamma_spent_at` reads for one service; more is refused as `Decode`, never
+/// truncated (a cut list would look like spends that stopped).
+pub const GAMMA_SPENDERS_MAX: usize = 100_000;
 
 /// The chain head, from a finalized block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,6 +318,27 @@ pub trait ChainClient: Send + Sync {
         who: &Hotkey,
         block: Block,
     ) -> impl Future<Output = Result<Option<Vec<(Uid, u16)>>, ClientError>> + Send;
+}
+
+/// What the gamma crediter reads (ADR 0030). Apart from [`ChainClient`], so the signer's and the
+/// auditor's clients and their test doubles need not carry it.
+pub trait GammaReads: Send + Sync {
+    /// `GammaSpent[netuid, service, *]` as of `block`: every hotkey that has spent gamma at
+    /// `service`, with its running total in 1e-9 gamma, sorted by hotkey. At most
+    /// [`GAMMA_SPENDERS_MAX`] (ADR 0030).
+    fn gamma_spent_at(
+        &self,
+        netuid: Netuid,
+        service: &Hotkey,
+        block: Block,
+    ) -> impl Future<Output = Result<Vec<(Hotkey, u64)>, ClientError>> + Send;
+    /// `RegisteredSubnetCounter[netuid]` as of `block`: it grows when the subnet is dissolved and
+    /// registered again, which clears every gamma total.
+    fn subnet_counter_at(
+        &self,
+        netuid: Netuid,
+        block: Block,
+    ) -> impl Future<Output = Result<u64, ClientError>> + Send;
 }
 
 /// A commit waiting for its reveal.

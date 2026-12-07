@@ -448,3 +448,44 @@ async fn null_with_no_weight_left_pays_every_uid_equally_and_history_stays_put()
     let now = ours.metagraph_at(NETUID, ours.head().await.unwrap().block).await.unwrap();
     assert_eq!(now.stake_leader(), Some(Uid::new(2)));
 }
+
+/// The gamma crediter's reads (ADR 0030): running totals per spender at one service, as of a
+/// block, and the counter that a re-registration grows while clearing every total.
+#[test]
+fn gamma_totals_and_the_subnet_counter() {
+    use sn46_chain::GammaReads;
+    let fake = chain(ConsensusMode::Yuma, false);
+    let client = fake.client(hot(1));
+    let (service, other) = (hot(50), hot(51));
+    let (a, b) = (hot(60), hot(61));
+    let start = Block::new(1_000);
+    fake.advance(1);
+    fake.spend_gamma(&service, &b, 2_000_000_000);
+    fake.spend_gamma(&service, &a, 100_000_000);
+    fake.spend_gamma(&other, &a, 7);
+    fake.advance(1);
+    fake.spend_gamma(&service, &a, 400_000_000);
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    rt.block_on(async {
+        let read = |block: u64| client.gamma_spent_at(NETUID, &service, Block::new(block));
+        assert_eq!(read(1_000).await.unwrap(), vec![]);
+        // Sorted by hotkey, totals as of the block.
+        assert_eq!(read(1_001).await.unwrap(), vec![(a, 100_000_000), (b, 2_000_000_000)]);
+        assert_eq!(read(1_002).await.unwrap(), vec![(a, 500_000_000), (b, 2_000_000_000)]);
+        assert_eq!(client.subnet_counter_at(NETUID, start).await.unwrap(), 0);
+        assert!(matches!(
+            client.gamma_spent_at(Netuid::new(9), &service, start).await,
+            Err(ClientError::NoSubnet)
+        ));
+    });
+    fake.advance(1);
+    fake.reregister();
+    rt.block_on(async {
+        assert_eq!(client.subnet_counter_at(NETUID, Block::new(1_003)).await.unwrap(), 1);
+        assert_eq!(client.subnet_counter_at(NETUID, Block::new(1_002)).await.unwrap(), 0);
+        assert_eq!(
+            client.gamma_spent_at(NETUID, &service, Block::new(1_003)).await.unwrap(),
+            vec![]
+        );
+    });
+}

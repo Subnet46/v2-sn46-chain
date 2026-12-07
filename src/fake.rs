@@ -9,8 +9,8 @@ use sn46_types::epoch::{ConsensusMode, WeightRow};
 use sn46_types::ids::{Block, Coldkey, Hotkey, Netuid, Uid};
 
 use crate::{
-    ChainClient, ClientError, Head, Landed, Metagraph, Neuron, Refusal, Runtime, SubnetParams,
-    row_lists,
+    ChainClient, ClientError, GammaReads, Head, Landed, Metagraph, Neuron, Refusal, Runtime,
+    SubnetParams, row_lists,
 };
 
 /// Milliseconds per block of the fast local image (experiment P: about 0.31 s).
@@ -99,6 +99,11 @@ struct State {
     /// The next this many head reads of `Weights` answer from a node one write behind (finney's
     /// load-balanced entrypoint, 5 Dec): the row before the last write.
     stale_weight_reads: u32,
+    /// `GammaSpent` per (service, spender): every change, as (block, total), oldest first. A
+    /// re-registration writes a 0 for every pair, as dissolution clears the totals.
+    gamma_spent: BTreeMap<(Hotkey, Hotkey), Vec<(u64, u64)>>,
+    /// `RegisteredSubnetCounter`: every change, as (block, counter), oldest first.
+    subnet_counter: Vec<(u64, u64)>,
 }
 
 /// The shared chain; make a client per signing hotkey with [`FakeChain::client`].
@@ -164,6 +169,9 @@ impl FakeChain {
             unclean_rate_limit: false,
             lost_outcomes: 0,
             stale_weight_reads: 0,
+            gamma_spent: BTreeMap::new(),
+            // 0 until the subnet is first dissolved (finney, 7 Dec: netuid 64 reads 0).
+            subnet_counter: vec![(block, 0)],
         };
         Self { state: Arc::new(Mutex::new(state)) }
     }
@@ -188,6 +196,27 @@ impl FakeChain {
                 }
             }
             apply_due_reveals(&mut s);
+        }
+    }
+
+    /// `spend_gamma(service, netuid, amount)` signed by `spender`, at the current block.
+    pub fn spend_gamma(&self, service: &Hotkey, spender: &Hotkey, amount: u64) {
+        let mut s = lock(&self.state);
+        let block = s.block;
+        let history = s.gamma_spent.entry((*service, *spender)).or_default();
+        let total = history.last().map_or(0, |(_, t)| *t).saturating_add(amount);
+        history.push((block, total));
+    }
+
+    /// The subnet is dissolved and registered again at the current block: the counter grows and
+    /// every gamma total is cleared.
+    pub fn reregister(&self) {
+        let mut s = lock(&self.state);
+        let block = s.block;
+        let counter = s.subnet_counter.last().map_or(0, |(_, c)| *c).saturating_add(1);
+        s.subnet_counter.push((block, counter));
+        for history in s.gamma_spent.values_mut() {
+            history.push((block, 0));
         }
     }
 
@@ -748,6 +777,46 @@ impl ChainClient for FakeClient {
             }
             let uid = Self::signer_uid(s, &who)?;
             Ok(s.revealed.get(&(block.get(), uid)).cloned())
+        })
+    }
+}
+
+impl GammaReads for FakeClient {
+    async fn gamma_spent_at(
+        &self,
+        netuid: Netuid,
+        service: &Hotkey,
+        block: Block,
+    ) -> Result<Vec<(Hotkey, u64)>, ClientError> {
+        self.read(|s| {
+            if netuid != s.params.netuid {
+                return Err(ClientError::NoSubnet);
+            }
+            let mut spent = Vec::new();
+            for ((svc, spender), history) in &s.gamma_spent {
+                let at = history.iter().rev().find(|(b, _)| *b <= block.get());
+                match at {
+                    Some((_, total)) if svc == service && *total > 0 => {
+                        spent.push((*spender, *total));
+                    }
+                    _ => {}
+                }
+            }
+            if spent.len() > crate::GAMMA_SPENDERS_MAX {
+                return Err(ClientError::Decode("more gamma spenders than GAMMA_SPENDERS_MAX"));
+            }
+            spent.sort_unstable_by(|a, b| a.0.public_key().cmp(b.0.public_key()));
+            Ok(spent)
+        })
+    }
+
+    async fn subnet_counter_at(&self, netuid: Netuid, block: Block) -> Result<u64, ClientError> {
+        self.read(|s| {
+            if netuid != s.params.netuid {
+                return Err(ClientError::NoSubnet);
+            }
+            let at = s.subnet_counter.iter().rev().find(|(b, _)| *b <= block.get());
+            Ok(at.map_or(0, |(_, counter)| *counter))
         })
     }
 }
