@@ -6,7 +6,7 @@ network.
 
 - `ChainClient`: the narrow set of reads (runtime, head, subnet parameters, metagraph, weights,
   pending emission, the miners' emission of an epoch, drand round, all also at a past block) and writes (`set_weights`, `commit_row`).
-- `live::LiveChain`: the subxt client, generated from `metadata/spec-499.scale`; `check_runtime`
+- `live::LiveChain`: the subxt client, generated from `metadata/spec-501.scale`; `check_runtime`
   refuses a node whose runtime differs.
 - `fake::FakeChain`: an in-memory model of the rules observed on spec 497: the pool split by prefix
   floors and stake dividends paid to staked UIDs, the weights rate limit,
