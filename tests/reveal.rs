@@ -80,7 +80,7 @@ fn chain() -> FakeChain {
         stake_rao: stake,
     };
     FakeChain::new(FakeSubnet {
-        runtime: Runtime { spec_version: 497, metadata_hash: [0; 32] },
+        runtime: Runtime { spec_version: 497 },
         params: SubnetParams {
             netuid: NETUID,
             tempo: 360,

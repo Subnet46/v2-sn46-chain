@@ -41,12 +41,10 @@ pub struct Head {
     pub timestamp_ms: u64,
 }
 
-/// What the runtime is, checked once at start-up against what this build was generated for.
+/// The runtime a node runs, as the client last checked it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Runtime {
     pub spec_version: u32,
-    /// Hash of the metadata of the pallets this client uses.
-    pub metadata_hash: [u8; 32],
 }
 
 /// One subnet's settings that the epoch job depends on.
@@ -156,8 +154,8 @@ pub enum ClientError {
     Unavailable,
     #[error("refused by the chain: {0:?}")]
     Refused(Refusal),
-    #[error("runtime is spec {got}, metadata differs from the one this build was made for")]
-    RuntimeMismatch { got: u32 },
+    #[error("runtime spec {got} changed {item}, which this build reads or writes")]
+    RuntimeMismatch { got: u32, item: &'static str },
     #[error("chain_checks = \"localnet\" is refused by a release build")]
     ChecksNotAllowed,
     #[error("the chain answered with something this client cannot read: {0}")]
@@ -178,20 +176,11 @@ pub enum ClientError {
     TooLateToCommit,
 }
 
-/// Start-up check (GRILL Q1): the node runs the runtime this build was generated for. Anything
-/// else is refused before a single row is built, because a renamed or reshaped call could store
-/// something other than what was sent.
-pub fn check_runtime(expected: Runtime, got: Runtime) -> Result<(), ClientError> {
-    if got == expected {
-        Ok(())
-    } else {
-        Err(ClientError::RuntimeMismatch { got: got.spec_version })
-    }
-}
-
 /// The chain as the signer and the watchdog use it. Rows are written as the signing hotkey the
 /// client was made with.
 pub trait ChainClient: Send + Sync {
+    /// The node's runtime, checked again after an upgrade: `RuntimeMismatch` names an item this
+    /// client uses that the new runtime changed (the start-up check, run on every new spec).
     fn runtime(&self) -> impl Future<Output = Result<Runtime, ClientError>> + Send;
     fn head(&self) -> impl Future<Output = Result<Head, ClientError>> + Send;
     fn subnet(

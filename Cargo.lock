@@ -3193,6 +3193,7 @@ dependencies = [
  "ark-serialize 0.4.2",
  "futures-util",
  "rand_core",
+ "scale-info",
  "serde_json",
  "sha2 0.10.9",
  "sn46-types",
