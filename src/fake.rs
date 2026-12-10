@@ -65,6 +65,8 @@ struct State {
     commits: Vec<Commit>,
     /// Drand rounds the chain lags behind real time (its off-chain worker).
     drand_lag: u64,
+    /// Milliseconds per block ([`BLOCK_MILLIS`] unless set).
+    block_millis: u64,
     /// Blocks the finalized head lags the tip (`head` reads finalized, `tip` the best block).
     finality_lag: u64,
     /// Every epoch block so far, oldest first.
@@ -147,6 +149,7 @@ impl FakeChain {
             last_update: BTreeMap::new(),
             commits: Vec::new(),
             drand_lag: 1,
+            block_millis: BLOCK_MILLIS,
             finality_lag: 0,
             epochs: vec![block],
             tempos: vec![(block, subnet.params.tempo)],
@@ -239,6 +242,12 @@ impl FakeChain {
     pub fn set_runtime(&self, runtime: Runtime) {
         lock(&self.state).runtime = runtime;
     }
+    /// The block time, set before the chain is used: 12,000 for the DO localnet and finney, where
+    /// a ten-block epoch leaves time to choose a drand round.
+    pub fn set_block_millis(&self, millis: u64) {
+        lock(&self.state).block_millis = millis;
+    }
+
     /// How many drand rounds the chain's store lags behind real time.
     pub fn set_drand_lag(&self, rounds: u64) {
         lock(&self.state).drand_lag = rounds;
@@ -294,14 +303,14 @@ fn snapshot(s: &mut State) {
     s.snapshots.push((block, neurons, owner));
 }
 
-fn timestamp_of(block: u64) -> u64 {
-    CLOCK_BASE_MILLIS.saturating_add(block.saturating_mul(BLOCK_MILLIS))
+fn timestamp_of(s: &State, block: u64) -> u64 {
+    CLOCK_BASE_MILLIS.saturating_add(block.saturating_mul(s.block_millis))
 }
 
 /// The newest round the chain had stored at `block`: what quicknet had published by then, less
 /// the chain's lag.
 fn drand_round_at(s: &State, block: u64) -> u64 {
-    crate::reveal::published_round(timestamp_of(block)).saturating_sub(s.drand_lag)
+    crate::reveal::published_round(timestamp_of(s, block)).saturating_sub(s.drand_lag)
 }
 
 /// What a reader at the finalized head sees, as the live client reads.
@@ -522,7 +531,7 @@ impl ChainClient for FakeClient {
     async fn head(&self) -> Result<Head, ClientError> {
         self.read(|s| {
             let block = finalized(s);
-            Ok(Head { block: Block::new(block), timestamp_ms: timestamp_of(block) })
+            Ok(Head { block: Block::new(block), timestamp_ms: timestamp_of(s, block) })
         })
     }
     async fn subnet(&self, netuid: Netuid) -> Result<SubnetParams, ClientError> {
@@ -607,7 +616,7 @@ impl ChainClient for FakeClient {
     }
 
     async fn tip(&self) -> Result<Head, ClientError> {
-        self.read(|s| Ok(Head { block: Block::new(s.block), timestamp_ms: timestamp_of(s.block) }))
+        self.read(|s| Ok(Head { block: Block::new(s.block), timestamp_ms: timestamp_of(s, s.block) }))
     }
 
     async fn last_epoch_at(&self, netuid: Netuid, block: Block) -> Result<Block, ClientError> {
@@ -621,7 +630,7 @@ impl ChainClient for FakeClient {
     }
 
     async fn timestamp_at(&self, block: Block) -> Result<u64, ClientError> {
-        self.read(|_| Ok(timestamp_of(block.get())))
+        self.read(|s| Ok(timestamp_of(s, block.get())))
     }
 
     async fn commit_row(
