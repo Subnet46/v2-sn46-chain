@@ -21,6 +21,9 @@ async fn the_live_client_reads_the_subnet_and_stores_a_row_and_the_burn_row() {
     // The effective cutoff, 13.889 tempos (experiment B), not the legacy `ActivityCutoff`.
     let cutoff = sn46_chain::activity_cutoff_blocks(13_889, params.tempo);
     assert_eq!(params.activity_cutoff_blocks, cutoff);
+    // The moving price decodes from the node's own type (a negative one would be `Decode`).
+    let head = ours.head().await.unwrap().block;
+    ours.moving_price_at(net.netuid, head).await.unwrap();
     let graph = ours.metagraph(net.netuid).await.unwrap();
     assert_eq!(graph.uid_of(&ours.hotkey()), Some(net.uid("validator")));
     assert_ne!(graph.neuron(net.uid("m1")).unwrap().coldkey, graph.owner_coldkey);

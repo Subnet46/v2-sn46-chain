@@ -22,6 +22,8 @@ pub const DRAND_PERIOD_MILLIS: u64 = 3_000;
 pub const CLOCK_BASE_MILLIS: u64 = 1_800_000_000_000;
 /// The most blocks one `advance` call walks, so a test cannot spin for ever.
 pub const ADVANCE_MAX: u64 = 1_000_000;
+/// The fake's `SubnetMovingPrice` until a test sets another: one TAO per alpha, as I96F32 bits.
+pub const ONE_TAO_PER_ALPHA: u128 = 1 << 32;
 
 /// What a reveal did at an epoch boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +78,8 @@ struct State {
     /// Blocks the next due epoch is held back (the per-block epoch cap).
     defer: u64,
     pending_server_emission: u64,
+    /// `SubnetMovingPrice` bits (I96F32) from each block on, as (block, bits), oldest first.
+    moving_price: Vec<(u64, u128)>,
     /// `TotalHotkeyAlpha` per hotkey: every change, as (block, total), oldest first.
     alpha: BTreeMap<Hotkey, Vec<(u64, u64)>>,
     /// Rao added to the miners' pool per block.
@@ -155,6 +159,7 @@ impl FakeChain {
             tempos: vec![(block, subnet.params.tempo)],
             defer: 0,
             pending_server_emission: 0,
+            moving_price: vec![(block, ONE_TAO_PER_ALPHA)],
             alpha: BTreeMap::new(),
             emission_per_block: subnet.emission_per_block,
             emissions: BTreeMap::new(),
@@ -281,6 +286,13 @@ impl FakeChain {
         let mut s = lock(&self.state);
         s.owner_hotkey = hotkey;
         snapshot(&mut s);
+    }
+    /// `SubnetMovingPrice` from now on, as I96F32 bits (TAO per alpha times 2^32).
+    pub fn set_moving_price(&self, bits: u128) {
+        let mut s = lock(&self.state);
+        let block = s.block;
+        s.moving_price.retain(|(at, _)| *at != block);
+        s.moving_price.push((block, bits));
     }
     /// The alpha staked on `uid`'s hotkey from now on.
     pub fn set_stake(&self, uid: Uid, rao: u64) {
@@ -686,6 +698,16 @@ impl ChainClient for FakeClient {
             // Collected every block since the last epoch at or before `block`.
             let last = s.epochs.iter().rev().find(|e| **e <= block.get()).copied().unwrap_or(0);
             Ok(s.emission_per_block.saturating_mul(block.get().saturating_sub(last)))
+        })
+    }
+
+    async fn moving_price_at(&self, netuid: Netuid, block: Block) -> Result<u128, ClientError> {
+        self.read(|s| {
+            if netuid != s.params.netuid {
+                return Err(ClientError::NoSubnet);
+            }
+            let at = s.moving_price.iter().rev().find(|(at, _)| *at <= block.get());
+            Ok(at.map_or(0, |(_, bits)| *bits))
         })
     }
 

@@ -132,6 +132,7 @@ pub const USED: Used = Used {
         (SUBTENSOR, "PendingServerEmission"),
         (SUBTENSOR, "RevealPeriodEpochs"),
         (SUBTENSOR, "SubnetEpochConsensus"),
+        (SUBTENSOR, "SubnetMovingPrice"),
         (SUBTENSOR, "SubnetOwner"),
         (SUBTENSOR, "SubnetOwnerHotkey"),
         (SUBTENSOR, "SubnetworkN"),
@@ -755,6 +756,13 @@ impl ChainClient for LiveChain {
         let at = self.at_block(block.get()).await?;
         let api = spec501::storage().subtensor_module();
         Ok(fetch(self.checks, &at, api.pending_server_emission(), (netuid(n),)).await?.0)
+    }
+
+    async fn moving_price_at(&self, n: Netuid, block: Block) -> Result<u128, ClientError> {
+        let at = self.at_block(block.get()).await?;
+        let api = spec501::storage().subtensor_module();
+        let price = fetch(self.checks, &at, api.subnet_moving_price(), (netuid(n),)).await?;
+        u128::try_from(price.bits).map_err(|_| ClientError::Decode("negative moving price"))
     }
 
     async fn weights_at(

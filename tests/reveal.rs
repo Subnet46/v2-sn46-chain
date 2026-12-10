@@ -304,6 +304,9 @@ impl ChainClient for Crossing {
     async fn pending_server_emission_at(&self, n: Netuid, b: Block) -> Result<u64, ClientError> {
         self.inner.pending_server_emission_at(n, b).await
     }
+    async fn moving_price_at(&self, n: Netuid, b: Block) -> Result<u128, ClientError> {
+        self.inner.moving_price_at(n, b).await
+    }
     async fn weights_at(
         &self,
         n: Netuid,
