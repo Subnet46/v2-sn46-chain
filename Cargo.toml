@@ -11,7 +11,7 @@ workspace = true
 [dependencies]
 sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "642184435e48635d69414a83c11fd4ff9a186f50" }
 thiserror = "2"
-# The client for a real node (GRILL Q1): typed calls and storage generated from the spec-499
+# The client for a real node (GRILL Q1): typed calls and storage generated from the spec-501
 # metadata checked in under metadata/, so a renamed call fails to compile, not on mainnet.
 subxt = "0.51"
 # Bounded concurrency for the per-neuron storage reads (`buffered`): one at a time, a 256-UID
