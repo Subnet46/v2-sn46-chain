@@ -3,14 +3,13 @@
 
 use sn46_chain::fake::{Event, FakeChain, FakeSubnet};
 use sn46_chain::{
-    ChainClient, ClientError, Neuron, Refusal, Runtime, SubnetParams, check_runtime,
-    rate_limit_open,
+    ChainClient, ClientError, Neuron, Refusal, Runtime, SubnetParams, rate_limit_open,
 };
 use sn46_types::epoch::{ConsensusMode, WeightRow};
 use sn46_types::ids::{Block, Coldkey, Hotkey, Netuid, Uid};
 
 const NETUID: Netuid = Netuid::new(2);
-const RUNTIME: Runtime = Runtime { spec_version: 497, metadata_hash: [7; 32] };
+const RUNTIME: Runtime = Runtime { spec_version: 497 };
 
 fn hot(n: u8) -> Hotkey {
     Hotkey::from_public_key([n; 32])
@@ -153,13 +152,17 @@ async fn a_yuma_row_past_the_activity_cutoff_no_longer_counts() {
 }
 
 #[tokio::test]
-async fn a_node_with_other_metadata_is_refused_at_start() {
+async fn an_upgrade_is_served_unless_it_changed_an_item_the_client_uses() {
     let fake = chain(ConsensusMode::Yuma, false);
     let client = fake.client(hot(2));
-    assert_eq!(check_runtime(RUNTIME, client.runtime().await.unwrap()), Ok(()));
-    fake.set_runtime(Runtime { spec_version: 497, metadata_hash: [8; 32] });
-    let got = client.runtime().await.unwrap();
-    assert_eq!(check_runtime(RUNTIME, got), Err(ClientError::RuntimeMismatch { got: 497 }));
+    assert_eq!(client.runtime().await, Ok(RUNTIME));
+    fake.upgrade(Runtime { spec_version: 498 }, None);
+    assert_eq!(client.runtime().await, Ok(Runtime { spec_version: 498 }));
+    fake.upgrade(Runtime { spec_version: 499 }, Some("Weights"));
+    let refused = ClientError::RuntimeMismatch { got: 499, item: "Weights" };
+    assert_eq!(client.runtime().await, Err(refused.clone()));
+    assert_eq!(client.head().await.map(|_| ()), Err(refused.clone()), "every read is refused");
+    assert_eq!(client.subnet(NETUID).await.map(|_| ()), Err(refused));
 }
 
 #[tokio::test]

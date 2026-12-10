@@ -1,6 +1,6 @@
 //! The subxt client for a real node (GRILL Q1), generated from the spec-501 metadata checked in
-//! under `metadata/`. Rows are read and written for mechanism 0, whose storage index is the
-//! netuid.
+//! under `metadata/`; it serves any runtime that leaves the items it uses alone ([`USED`]). Rows
+//! are read and written for mechanism 0, whose storage index is the netuid.
 
 use std::sync::Arc;
 
@@ -88,8 +88,194 @@ async fn with_deadline<T>(
     tokio::time::timeout(limit, future).await.unwrap_or(Err(ClientError::Unavailable))
 }
 
-/// The spec this client was generated for (finney since 10 Dec 2026).
+/// The spec the compiled metadata came from (finney, 10 Dec 2026). A node on another spec is
+/// served as long as everything in [`USED`] is unchanged ([`compatible`]).
 pub const SPEC_VERSION: u32 = 501;
+
+/// Specs a client remembers as fitting: the current one and the few an archive read goes back to.
+const FITTED_MAX: usize = 4;
+
+/// The metadata the client was generated from.
+const COMPILED: &[u8] = include_bytes!("../metadata/spec-501.scale");
+
+/// Every runtime item the client reads, writes or decodes: the only ones a runtime upgrade must
+/// leave alone. A new read or call is added here with it (`tests/metadata.rs` checks the list).
+/// What signing and submitting a write needs besides is checked by [`compatible`] itself.
+#[derive(Debug)]
+pub struct Used {
+    pub calls: &'static [&'static str],
+    /// `(pallet, event)`: `System.ExtrinsicFailed` is how subxt tells a failed call from a landed
+    /// one (`wait_for_success`).
+    pub events: &'static [(&'static str, &'static str)],
+    /// `(pallet, entry)`.
+    pub storage: &'static [(&'static str, &'static str)],
+}
+
+const SUBTENSOR: &str = "SubtensorModule";
+
+pub const USED: Used = Used {
+    calls: &["set_weights", "commit_timelocked_weights"],
+    events: &[
+        (SUBTENSOR, "IncentiveAlphaEmittedToMiners"),
+        (SUBTENSOR, "TimelockedWeightsRevealed"),
+        ("System", "ExtrinsicFailed"),
+    ],
+    storage: &[
+        (SUBTENSOR, "ActivityCutoffFactorMilli"),
+        (SUBTENSOR, "CommitRevealWeightsEnabled"),
+        (SUBTENSOR, "CommitRevealWeightsVersion"),
+        (SUBTENSOR, "Keys"),
+        (SUBTENSOR, "LastMechansimStepBlock"),
+        (SUBTENSOR, "LastUpdate"),
+        (SUBTENSOR, "NetworksAdded"),
+        (SUBTENSOR, "Owner"),
+        (SUBTENSOR, "PendingServerEmission"),
+        (SUBTENSOR, "RevealPeriodEpochs"),
+        (SUBTENSOR, "SubnetEpochConsensus"),
+        (SUBTENSOR, "SubnetOwner"),
+        (SUBTENSOR, "SubnetOwnerHotkey"),
+        (SUBTENSOR, "SubnetworkN"),
+        (SUBTENSOR, "Tempo"),
+        (SUBTENSOR, "TotalHotkeyAlpha"),
+        (SUBTENSOR, "Uids"),
+        (SUBTENSOR, "ValidatorPermit"),
+        (SUBTENSOR, "Weights"),
+        (SUBTENSOR, "WeightsSetRateLimit"),
+        (SUBTENSOR, "WeightsVersionKey"),
+        ("Timestamp", "Now"),
+        ("Drand", "LastStoredRound"),
+    ],
+};
+
+static COMPILED_METADATA: std::sync::LazyLock<Option<subxt::Metadata>> =
+    std::sync::LazyLock::new(|| subxt::Metadata::decode_from(COMPILED).ok());
+
+/// Whether `node` serves everything in [`USED`] exactly as the compiled metadata describes it
+/// (storage entries with their pallet's prefix, hashers, keys, value and default; call
+/// arguments; event fields), and signs and submits a write as it does ([`writes_fit`]).
+/// Anything else may change. `Err` names the first item that differs or is missing.
+pub fn compatible(node: &subxt::Metadata) -> Result<(), &'static str> {
+    let ours = COMPILED_METADATA.as_ref().ok_or("compiled metadata")?;
+    for &(pallet, entry) in USED.storage {
+        same(ours, node, pallet, |m| Some(m.pallet_by_name(pallet)?.storage()?.prefix()))?;
+        same(ours, node, entry, |m| m.pallet_by_name(pallet)?.storage_hash(entry))?;
+    }
+    for &call in USED.calls {
+        same(ours, node, call, |m| m.pallet_by_name(SUBTENSOR)?.call_hash(call))?;
+    }
+    for &(pallet, event) in USED.events {
+        same(ours, node, event, |m| event_shape(m, pallet, event))?;
+    }
+    // Where subxt reads every block's events from, whatever the events (Codex review): only the
+    // place, since its value holds every pallet's events and changes with any of them.
+    same(ours, node, "System.Events", |m| {
+        let storage = m.pallet_by_name("System")?.storage()?;
+        let entry = storage.entry_by_name("Events")?;
+        Some((storage.prefix(), entry.keys().count()))
+    })?;
+    writes_fit(ours, node)
+}
+
+/// `Ok` if `shape` is known on the compiled metadata and the same on the node's, else `item`.
+fn same<'m, T: PartialEq>(
+    ours: &'m subxt::Metadata,
+    node: &'m subxt::Metadata,
+    item: &'static str,
+    shape: impl Fn(&'m subxt::Metadata) -> Option<T>,
+) -> Result<(), &'static str> {
+    let compiled = shape(ours);
+    if compiled.is_some() && compiled == shape(node) { Ok(()) } else { Err(item) }
+}
+
+/// What a write needs beyond its call (Codex review): a v4 extrinsic, as subxt prefers it; the
+/// transaction extensions it is signed with; the sr25519 signature and account address; the
+/// nonce, which subxt reads through the runtime API. A change to any fails both writes.
+fn writes_fit(ours: &subxt::Metadata, node: &subxt::Metadata) -> Result<(), &'static str> {
+    same(ours, node, "extrinsic version 4", |m| {
+        m.extrinsic().supported_versions().contains(&4).then_some(())
+    })?;
+    same(ours, node, "transaction extensions", signing_shape)?;
+    same(ours, node, "signature", |m| signer_shape(m, "Sr25519", |i| i.signature_id))?;
+    same(ours, node, "address", |m| signer_shape(m, "Id", |i| i.address_id))?;
+    same(ours, node, "AccountNonceApi", |m| {
+        Some(
+            m.runtime_api_trait_by_name("AccountNonceApi")?.method_by_name("account_nonce")?.hash(),
+        )
+    })
+}
+
+/// A transaction extension: its name and the hashes of its explicit and implicit types.
+type Signing<'m> = (&'m str, [u8; 32], [u8; 32]);
+
+/// The transaction extensions a v4 write is signed with (version 0) that carry data: names and
+/// both types, in order. One whose types are empty encodes to nothing, and subxt signs past it
+/// whatever its name (finney 501 added `CheckPqBinding`).
+fn signing_shape(m: &subxt::Metadata) -> Option<Vec<Signing<'_>>> {
+    let types = m.types();
+    let extensions = m.extrinsic().transaction_extensions_by_version(0)?;
+    extensions
+        .filter(|e| !empty(types, e.extra_ty(), 0) || !empty(types, e.additional_ty(), 0))
+        .map(|e| {
+            Some((e.identifier(), m.type_hash(e.extra_ty())?, m.type_hash(e.additional_ty())?))
+        })
+        .collect()
+}
+
+type SignatureIds = subxt::ext::frame_decode::extrinsics::ExtrinsicSignatureInfo<u32>;
+
+/// The variant `name` of the extrinsic's signature or address type (`pick`): its index and field
+/// types. Only the variant this client signs with must stay; other schemes may come and go.
+fn signer_shape(
+    m: &subxt::Metadata,
+    name: &str,
+    pick: impl Fn(&SignatureIds) -> u32,
+) -> Option<(u8, Vec<[u8; 32]>)> {
+    use subxt::ext::frame_decode::extrinsics::ExtrinsicTypeInfo;
+    let ids = m.extrinsic_signature_info().ok()?;
+    let scale_info::TypeDef::Variant(def) = &m.types().resolve(pick(&ids))?.type_def else {
+        return None;
+    };
+    let variant = def.variants.iter().find(|v| v.name == name)?;
+    let fields = variant.fields.iter().map(|f| m.type_hash(f.ty.id));
+    Some((variant.index, fields.collect::<Option<_>>()?))
+}
+
+/// How deep a type is walked to see it encodes to zero bytes; deeper counts as data.
+const EMPTY_DEPTH_MAX: u32 = 8;
+
+/// Whether type `id` encodes to zero bytes, as subxt's extension encoder decides it.
+fn empty(types: &scale_info::PortableRegistry, id: u32, depth: u32) -> bool {
+    use scale_info::TypeDef;
+    let Some(ty) = types.resolve(id) else { return false };
+    let deeper = |id: u32| depth < EMPTY_DEPTH_MAX && empty(types, id, depth.saturating_add(1));
+    match &ty.type_def {
+        TypeDef::Composite(c) => c.fields.iter().all(|f| deeper(f.ty.id)),
+        TypeDef::Tuple(t) => t.fields.iter().all(|f| deeper(f.id)),
+        TypeDef::Array(a) => a.len == 0 || deeper(a.type_param.id),
+        _ => false,
+    }
+}
+
+/// An event's field names and types, as the decoder reads them; `None` if a type has no hash.
+fn event_shape<'m>(
+    m: &'m subxt::Metadata,
+    pallet: &str,
+    event: &str,
+) -> Option<Vec<(Option<&'m str>, [u8; 32])>> {
+    let pallet = m.pallet_by_name(pallet)?;
+    let variant = pallet.event_variants()?.iter().find(|v| v.name == event)?;
+    variant.fields.iter().map(|f| Some((f.name.as_deref(), m.type_hash(f.ty.id)?))).collect()
+}
+
+/// The start-up and re-check rule for `checks`: per item under `Strict`, the spec under
+/// `Localnet` (whose storage defaults differ, so its items are only read unvalidated).
+fn fits(checks: ChainChecks, spec: u32, node: &subxt::Metadata) -> Result<(), ClientError> {
+    let item = match checks {
+        ChainChecks::Strict => compatible(node).err(),
+        ChainChecks::Localnet => (!LOCALNET_SPECS.contains(&spec)).then_some("spec"),
+    };
+    item.map_or(Ok(()), |item| Err(ClientError::RuntimeMismatch { got: spec, item }))
+}
 
 /// The specs a localnet may run under `chain_checks = "localnet"`: spec 497 (the DO test chain)
 /// has the same index and shape for everything the client uses (`tests/metadata.rs`).
@@ -106,6 +292,8 @@ pub struct LiveChain {
     checks: ChainChecks,
     /// When the finalized head last moved: a head stuck on one block is an outage.
     head_watch: std::sync::Mutex<HeadWatch>,
+    /// The specs that passed [`fits`], at most `FITTED_MAX`, the oldest dropped first.
+    fitted: std::sync::Mutex<Vec<u32>>,
 }
 
 impl std::fmt::Debug for LiveChain {
@@ -156,19 +344,14 @@ impl LiveChain {
             .await
             .map_err(unavailable)?;
         let at = api.at_current_block().await.map_err(unavailable)?;
-        let fits = match checks {
-            ChainChecks::Strict => spec501::is_codegen_valid_for(at.metadata_ref()),
-            ChainChecks::Localnet => LOCALNET_SPECS.contains(&at.spec_version()),
-        };
-        if !fits {
-            return Err(ClientError::RuntimeMismatch { got: at.spec_version() });
-        }
+        fits(checks, at.spec_version(), at.metadata_ref())?;
         // The head is known from the start: a client whose first read is historical (the auditor)
         // routes it by age too (Codex wave-1 review).
         let mut watch = HeadWatch::default();
         watch.observe(at.block_number(), std::time::Instant::now())?;
         let head_watch = std::sync::Mutex::new(watch);
-        Ok(Self { api, archive: None, rpc, signer, checks, head_watch })
+        let fitted = std::sync::Mutex::new(vec![at.spec_version()]);
+        Ok(Self { api, archive: None, rpc, signer, checks, head_watch, fitted })
     }
 
     /// Reads at blocks more than `RECENT_BLOCKS` behind the finalized head go to the archive node
@@ -180,13 +363,7 @@ impl LiveChain {
             .await
             .map_err(unavailable)?;
         let at = api.at_current_block().await.map_err(unavailable)?;
-        let fits = match self.checks {
-            ChainChecks::Strict => spec501::is_codegen_valid_for(at.metadata_ref()),
-            ChainChecks::Localnet => LOCALNET_SPECS.contains(&at.spec_version()),
-        };
-        if !fits {
-            return Err(ClientError::RuntimeMismatch { got: at.spec_version() });
-        }
+        fits(self.checks, at.spec_version(), at.metadata_ref())?;
         // Compatible metadata is not the same chain: block numbers must mean the same blocks.
         if api.genesis_hash() != self.api.genesis_hash() {
             return Err(ClientError::Decode("the archive node serves another chain"));
@@ -215,6 +392,28 @@ impl LiveChain {
         let at = self.api.at_current_block().await.map_err(unavailable)?;
         let mut watch = self.head_watch.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         watch.observe(at.block_number(), std::time::Instant::now())?;
+        drop(watch);
+        self.fit(at)
+    }
+
+    /// The state at `block`, from the archive when it is old ([`LiveChain::reader`]).
+    async fn at_block(&self, block: u64) -> Result<AtBlock, ClientError> {
+        self.fit(self.reader(block).at_block(block).await.map_err(unavailable)?)
+    }
+
+    /// `at`, if its runtime [`fits`]: every read and write goes through here, so one made under a
+    /// runtime that changed an item the client uses is refused, whichever item it touches and
+    /// whatever block it reads (Codex plan review). A spec is checked once.
+    fn fit(&self, at: AtBlock) -> Result<AtBlock, ClientError> {
+        let spec = at.spec_version();
+        let mut fitted = self.fitted.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !fitted.contains(&spec) {
+            fits(self.checks, spec, at.metadata_ref())?;
+            if fitted.len() >= FITTED_MAX {
+                fitted.remove(0);
+            }
+            fitted.push(spec);
+        }
         Ok(at)
     }
 }
@@ -423,8 +622,7 @@ impl LiveChain {
 impl ChainClient for LiveChain {
     async fn runtime(&self) -> Result<Runtime, ClientError> {
         let at = self.at().await?;
-        let hash = at.metadata_ref().hasher().hash();
-        Ok(Runtime { spec_version: at.spec_version(), metadata_hash: hash })
+        Ok(Runtime { spec_version: at.spec_version() })
     }
 
     async fn head(&self) -> Result<Head, ClientError> {
@@ -439,7 +637,7 @@ impl ChainClient for LiveChain {
     }
 
     async fn subnet_at(&self, n: Netuid, block: Block) -> Result<SubnetParams, ClientError> {
-        let at = self.reader(block.get()).at_block(block.get()).await.map_err(unavailable)?;
+        let at = self.at_block(block.get()).await?;
         self.params_in(&at, n).await
     }
 
@@ -497,7 +695,7 @@ impl ChainClient for LiveChain {
     }
 
     async fn drand_round_at(&self, block: Block) -> Result<u64, ClientError> {
-        let at = self.reader(block.get()).at_block(block.get()).await.map_err(unavailable)?;
+        let at = self.at_block(block.get()).await?;
         fetch(self.checks, &at, spec501::storage().drand().last_stored_round(), ()).await
     }
 
@@ -506,13 +704,13 @@ impl ChainClient for LiveChain {
         // chainHead_v1 that is a finalized block (Codex pass 4).
         let header = self.rpc.chain_get_header(None).await.map_err(unavailable)?;
         let number = header.ok_or(ClientError::Unavailable)?.number;
-        let at = self.api.at_block(number).await.map_err(unavailable)?;
+        let at = self.fit(self.api.at_block(number).await.map_err(unavailable)?)?;
         let now = fetch(self.checks, &at, spec501::storage().timestamp().now(), ()).await?;
         Ok(Head { block: Block::new(at.block_number()), timestamp_ms: now })
     }
 
     async fn last_epoch_at(&self, n: Netuid, block: Block) -> Result<Block, ClientError> {
-        let at = self.reader(block.get()).at_block(block.get()).await.map_err(unavailable)?;
+        let at = self.at_block(block.get()).await?;
         let api = spec501::storage().subtensor_module();
         Ok(Block::new(
             fetch(self.checks, &at, api.last_mechansim_step_block(), (netuid(n),)).await?,
@@ -520,7 +718,7 @@ impl ChainClient for LiveChain {
     }
 
     async fn timestamp_at(&self, block: Block) -> Result<u64, ClientError> {
-        let at = self.reader(block.get()).at_block(block.get()).await.map_err(unavailable)?;
+        let at = self.at_block(block.get()).await?;
         fetch(self.checks, &at, spec501::storage().timestamp().now(), ()).await
     }
 
@@ -535,7 +733,7 @@ impl ChainClient for LiveChain {
     }
 
     async fn metagraph_at(&self, n: Netuid, block: Block) -> Result<Metagraph, ClientError> {
-        let at = self.reader(block.get()).at_block(block.get()).await.map_err(unavailable)?;
+        let at = self.at_block(block.get()).await?;
         let api = spec501::storage().subtensor_module();
         let owner = fetch(self.checks, &at, api.subnet_owner(), (netuid(n),)).await?;
         let owner_hotkey = self.owner_hotkey(&at, n).await?;
@@ -554,7 +752,7 @@ impl ChainClient for LiveChain {
         n: Netuid,
         block: Block,
     ) -> Result<u64, ClientError> {
-        let at = self.reader(block.get()).at_block(block.get()).await.map_err(unavailable)?;
+        let at = self.at_block(block.get()).await?;
         let api = spec501::storage().subtensor_module();
         Ok(fetch(self.checks, &at, api.pending_server_emission(), (netuid(n),)).await?.0)
     }
@@ -565,7 +763,7 @@ impl ChainClient for LiveChain {
         uid: Uid,
         block: Block,
     ) -> Result<Vec<(Uid, u16)>, ClientError> {
-        let at = self.reader(block.get()).at_block(block.get()).await.map_err(unavailable)?;
+        let at = self.at_block(block.get()).await?;
         let api = spec501::storage().subtensor_module();
         let row = fetch(self.checks, &at, api.weights(), (index(n), uid.get())).await?;
         let mut row: Vec<(Uid, u16)> =
@@ -580,7 +778,7 @@ impl ChainClient for LiveChain {
         block: Block,
     ) -> Result<Option<Vec<u64>>, ClientError> {
         use spec501::subtensor_module::events::IncentiveAlphaEmittedToMiners;
-        let at = self.reader(block.get()).at_block(block.get()).await.map_err(unavailable)?;
+        let at = self.at_block(block.get()).await?;
         let events = at.events().fetch().await.map_err(unavailable)?;
         let mut found = None;
         for event in events.find::<IncentiveAlphaEmittedToMiners>() {
@@ -602,7 +800,7 @@ impl ChainClient for LiveChain {
         hotkey: &Hotkey,
         block: Block,
     ) -> Result<u64, ClientError> {
-        let at = self.reader(block.get()).at_block(block.get()).await.map_err(unavailable)?;
+        let at = self.at_block(block.get()).await?;
         let api = spec501::storage().subtensor_module();
         let account = subxt::utils::AccountId32(*hotkey.public_key());
         Ok(fetch(self.checks, &at, api.total_hotkey_alpha(), (account, netuid(n))).await?.0)
@@ -615,7 +813,7 @@ impl ChainClient for LiveChain {
         block: Block,
     ) -> Result<Block, ClientError> {
         // The tip only: recent, the main node holds it.
-        let at = self.api.at_block(block.get()).await.map_err(unavailable)?;
+        let at = self.fit(self.api.at_block(block.get()).await.map_err(unavailable)?)?;
         let api = spec501::storage().subtensor_module();
         let updates = fetch(self.checks, &at, api.last_update(), (index(n),)).await?;
         Ok(Block::new(updates.get(usize::from(uid.get())).copied().unwrap_or(0)))
@@ -635,7 +833,7 @@ impl ChainClient for LiveChain {
         block: Block,
     ) -> Result<Option<Vec<(Uid, u16)>>, ClientError> {
         use spec501::subtensor_module::events::TimelockedWeightsRevealed;
-        let at = self.reader(block.get()).at_block(block.get()).await.map_err(unavailable)?;
+        let at = self.at_block(block.get()).await?;
         let events = at.events().fetch().await.map_err(unavailable)?;
         let ours = *who.public_key();
         let mut opened = false;

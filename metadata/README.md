@@ -6,8 +6,12 @@ length prefix), read-only from finney (`entrypoint-finney.opentensor.ai`, finali
 Not `state_getMetadata`: that serves V14, whose hash differs, so the start-up check would refuse a
 node running exactly this runtime.
 
-The strict start-up check (`spec501::is_codegen_valid_for`) passes on finney and refuses a localnet
-build (it adds `SubtensorModule.faucet` and changes storage defaults); localnet nodes such as the
-DO test chain (still spec 497) run with `chain_checks = "localnet"`, which checks the spec number
-only (`live::LOCALNET_SPECS`). `tests/metadata.rs` holds both facts, and that every call and storage
-entry the client uses has the same index and shape in finney 501 and the localnet 497 fixture.
+The strict check (`live::compatible`) compares only what the client uses (`live::USED`: storage
+entries with their defaults, call arguments, event fields) with this file, on every runtime a read
+or write meets. A runtime upgrade that leaves those alone needs no new file and no release (finney
+498 and 499 pass, `tests/metadata.rs`); refresh this file only when the check refuses a runtime,
+naming the item that changed. It refuses the localnet build (changed storage defaults); localnet
+nodes such as the DO test chain (still spec 497) run with `chain_checks = "localnet"`, which checks
+the spec number only (`live::LOCALNET_SPECS`). `tests/metadata.rs` also checks that every call and
+storage entry the client uses has the same index and shape in finney 501 and the localnet 497
+fixture.

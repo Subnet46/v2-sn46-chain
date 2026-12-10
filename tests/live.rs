@@ -3,7 +3,7 @@
 mod common;
 
 use common::Localnet;
-use sn46_chain::{ChainClient, ClientError, Refusal, check_runtime};
+use sn46_chain::{ChainClient, ClientError, Refusal};
 use sn46_types::epoch::{ConsensusMode, WeightRow};
 use sn46_types::ids::Uid;
 
@@ -14,7 +14,7 @@ async fn the_live_client_reads_the_subnet_and_stores_a_row_and_the_burn_row() {
     let ours = net.client("validator").await;
     let runtime = ours.runtime().await.unwrap();
     assert!(sn46_chain::live::LOCALNET_SPECS.contains(&runtime.spec_version));
-    assert_eq!(check_runtime(runtime, ours.runtime().await.unwrap()), Ok(()));
+    assert_eq!(ours.runtime().await, Ok(runtime), "a second look at the same spec");
 
     let params = ours.subnet(net.netuid).await.unwrap();
     assert!(!params.commit_reveal, "the harness starts with commit-reveal off (mode B)");

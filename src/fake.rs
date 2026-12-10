@@ -50,6 +50,8 @@ type Snapshot = (u64, Vec<Neuron>, Option<Hotkey>);
 #[derive(Debug)]
 struct State {
     runtime: Runtime,
+    /// The item the runtime's last upgrade changed, if it changed one the client uses.
+    changed: Option<&'static str>,
     block: u64,
     params: SubnetParams,
     owner_coldkey: Coldkey,
@@ -136,6 +138,7 @@ impl FakeChain {
         let block = subnet.params.last_epoch_block.get();
         let state = State {
             runtime: subnet.runtime,
+            changed: None,
             block,
             params: subnet.params,
             owner_coldkey: subnet.owner_coldkey,
@@ -235,9 +238,11 @@ impl FakeChain {
     pub fn stale_weight_reads(&self, reads: u32) {
         lock(&self.state).stale_weight_reads = reads;
     }
-    /// The runtime the node reports (to test the start-up check).
-    pub fn set_runtime(&self, runtime: Runtime) {
-        lock(&self.state).runtime = runtime;
+    /// A runtime upgrade to `runtime`, changing `changed` among the items the client uses.
+    pub fn upgrade(&self, runtime: Runtime, changed: Option<&'static str>) {
+        let mut state = lock(&self.state);
+        state.runtime = runtime;
+        state.changed = changed;
     }
     /// How many drand rounds the chain's store lags behind real time.
     pub fn set_drand_lag(&self, rounds: u64) {
@@ -311,6 +316,17 @@ fn drand_round(s: &State) -> u64 {
 
 fn finalized(s: &State) -> u64 {
     s.block.saturating_sub(s.finality_lag)
+}
+
+/// What every read and write meets first: a node out of reach, or a runtime that changed an
+/// item the client uses (as `LiveChain` refuses every block of such a runtime).
+fn gate(s: &State) -> Result<(), ClientError> {
+    if !s.available {
+        return Err(ClientError::Unavailable);
+    }
+    s.changed.map_or(Ok(()), |item| {
+        Err(ClientError::RuntimeMismatch { got: s.runtime.spec_version, item })
+    })
 }
 
 /// Every UID of a row is a registered neuron (the runtime's `UidVecContainInvalidOne` check).
@@ -462,9 +478,7 @@ fn apply_due_reveals(s: &mut State) {
 impl FakeClient {
     fn read<T>(&self, f: impl FnOnce(&State) -> Result<T, ClientError>) -> Result<T, ClientError> {
         let s = lock(&self.state);
-        if !s.available {
-            return Err(ClientError::Unavailable);
-        }
+        gate(&s)?;
         f(&s)
     }
 
@@ -542,9 +556,7 @@ impl ChainClient for FakeClient {
     }
     async fn weights(&self, netuid: Netuid, uid: Uid) -> Result<Vec<(Uid, u16)>, ClientError> {
         let mut s = lock(&self.state);
-        if !s.available {
-            return Err(ClientError::Unavailable);
-        }
+        gate(&s)?;
         if netuid != s.params.netuid {
             return Err(ClientError::NoSubnet);
         }
@@ -570,9 +582,7 @@ impl ChainClient for FakeClient {
     }
     async fn set_weights(&self, netuid: Netuid, row: &WeightRow) -> Result<Landed, ClientError> {
         let mut s = lock(&self.state);
-        if !s.available {
-            return Err(ClientError::Unavailable);
-        }
+        gate(&s)?;
         if netuid != s.params.netuid {
             return Err(ClientError::NoSubnet);
         }
@@ -631,9 +641,7 @@ impl ChainClient for FakeClient {
         round: u64,
     ) -> Result<Landed, ClientError> {
         let mut s = lock(&self.state);
-        if !s.available {
-            return Err(ClientError::Unavailable);
-        }
+        gate(&s)?;
         if netuid != s.params.netuid {
             return Err(ClientError::NoSubnet);
         }

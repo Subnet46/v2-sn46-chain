@@ -14,6 +14,9 @@ thiserror = "2"
 # The client for a real node (GRILL Q1): typed calls and storage generated from the spec-501
 # metadata checked in under metadata/, so a renamed call fails to compile, not on mainnet.
 subxt = "0.51"
+# The metadata's type definitions (already under subxt): which transaction extensions carry data,
+# the only ones a runtime upgrade must leave as they were for our writes to encode.
+scale-info = { version = "2", default-features = false }
 # Bounded concurrency for the per-neuron storage reads (`buffered`): one at a time, a 256-UID
 # metagraph took ~2.5 min against the finney entrypoint (payout-fix, 5 Dec). Already in the tree
 # through subxt.
