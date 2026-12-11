@@ -251,6 +251,13 @@ pub trait ChainClient: Send + Sync {
         netuid: Netuid,
         block: Block,
     ) -> impl Future<Output = Result<u64, ClientError>> + Send;
+    /// `SubnetMovingPrice[netuid]` as of `block`: the chain's moving average of the alpha price in
+    /// TAO, as the bits of its I96F32 (TAO per alpha times 2^32). A negative value is `Decode`.
+    fn moving_price_at(
+        &self,
+        netuid: Netuid,
+        block: Block,
+    ) -> impl Future<Output = Result<u128, ClientError>> + Send;
     /// `Weights[netuid, uid]` as of `block`: the row as stored then, every non-zero entry sorted
     /// by UID. The epoch at block `b` pays by the row stored at `b - 1` (its coinbase runs before
     /// the block's extrinsics), or by the row a reveal in `b` stored.

@@ -451,3 +451,23 @@ async fn null_with_no_weight_left_pays_every_uid_equally_and_history_stays_put()
     let now = ours.metagraph_at(NETUID, ours.head().await.unwrap().block).await.unwrap();
     assert_eq!(now.stake_leader(), Some(Uid::new(2)));
 }
+
+#[tokio::test]
+async fn the_moving_price_is_read_as_of_a_block() {
+    let fake = chain(ConsensusMode::Null, false);
+    let ours = fake.client(hot(2));
+    let start = ours.head().await.unwrap().block;
+    let one = sn46_chain::fake::ONE_TAO_PER_ALPHA;
+    assert_eq!(ours.moving_price_at(NETUID, start).await.unwrap(), one, "one TAO until set");
+    fake.advance(3);
+    fake.set_moving_price(one / 500);
+    let set_at = ours.head().await.unwrap().block;
+    fake.advance(3);
+    assert_eq!(ours.moving_price_at(NETUID, start).await.unwrap(), one, "older blocks keep theirs");
+    assert_eq!(ours.moving_price_at(NETUID, set_at).await.unwrap(), one / 500);
+    assert_eq!(
+        ours.moving_price_at(Netuid::new(9), set_at).await,
+        Err(ClientError::NoSubnet),
+        "another subnet has no price here"
+    );
+}
