@@ -80,6 +80,13 @@ async fn connect_rpc(url: &str) -> Result<subxt::rpcs::RpcClient, ClientError> {
 /// Finality on subtensor takes seconds; minutes without it mean the node or the chain is stuck.
 pub const FINALIZE_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
 
+/// The longest one read may take: a few storage entries at one block. A node that answers slower
+/// is treated as unavailable, so a tick never hangs on a read.
+pub const READ_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// The longest one metagraph read may take: three entries per neuron. Seconds while the node
+/// answers at once; minutes when it makes requests wait out its work limit (`WORK_LIMIT_TEXT`).
+pub const METAGRAPH_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// `future`, or `Unavailable` once `limit` has passed.
 async fn with_deadline<T>(
     future: impl std::future::Future<Output = Result<T, ClientError>>,
@@ -622,60 +629,84 @@ impl LiveChain {
 
 impl ChainClient for LiveChain {
     async fn runtime(&self) -> Result<Runtime, ClientError> {
-        let at = self.at().await?;
-        Ok(Runtime { spec_version: at.spec_version() })
+        let read = async {
+            let at = self.at().await?;
+            Ok(Runtime { spec_version: at.spec_version() })
+        };
+        with_deadline(read, READ_WAIT).await
     }
 
     async fn head(&self) -> Result<Head, ClientError> {
-        let at = self.at().await?;
-        let now = fetch(self.checks, &at, spec501::storage().timestamp().now(), ()).await?;
-        Ok(Head { block: Block::new(at.block_number()), timestamp_ms: now })
+        let read = async {
+            let at = self.at().await?;
+            let now = fetch(self.checks, &at, spec501::storage().timestamp().now(), ()).await?;
+            Ok(Head { block: Block::new(at.block_number()), timestamp_ms: now })
+        };
+        with_deadline(read, READ_WAIT).await
     }
 
     async fn subnet(&self, n: Netuid) -> Result<SubnetParams, ClientError> {
-        let at = self.at().await?;
-        self.params_in(&at, n).await
+        let read = async {
+            let at = self.at().await?;
+            self.params_in(&at, n).await
+        };
+        with_deadline(read, READ_WAIT).await
     }
 
     async fn subnet_at(&self, n: Netuid, block: Block) -> Result<SubnetParams, ClientError> {
-        let at = self.at_block(block.get()).await?;
-        self.params_in(&at, n).await
+        let read = async {
+            let at = self.at_block(block.get()).await?;
+            self.params_in(&at, n).await
+        };
+        with_deadline(read, READ_WAIT).await
     }
 
     async fn metagraph(&self, n: Netuid) -> Result<Metagraph, ClientError> {
-        let at = self.at().await?;
-        let api = spec501::storage().subtensor_module();
-        let owner = fetch(self.checks, &at, api.subnet_owner(), (netuid(n),)).await?;
-        let owner_hotkey = self.owner_hotkey(&at, n).await?;
-        let neurons = self.neurons(&at, n).await?;
-        Ok(Metagraph {
-            netuid: n,
-            block: Block::new(at.block_number()),
-            owner_coldkey: Coldkey::from_public_key(owner.0),
-            owner_hotkey,
-            neurons,
-        })
+        let read = async {
+            let at = self.at().await?;
+            let api = spec501::storage().subtensor_module();
+            let owner = fetch(self.checks, &at, api.subnet_owner(), (netuid(n),)).await?;
+            let owner_hotkey = self.owner_hotkey(&at, n).await?;
+            let neurons = self.neurons(&at, n).await?;
+            Ok(Metagraph {
+                netuid: n,
+                block: Block::new(at.block_number()),
+                owner_coldkey: Coldkey::from_public_key(owner.0),
+                owner_hotkey,
+                neurons,
+            })
+        };
+        with_deadline(read, METAGRAPH_WAIT).await
     }
 
     async fn weights(&self, n: Netuid, uid: Uid) -> Result<Vec<(Uid, u16)>, ClientError> {
-        let at = self.at().await?;
-        let api = spec501::storage().subtensor_module();
-        let row = fetch(self.checks, &at, api.weights(), (index(n), uid.get())).await?;
-        let mut row: Vec<(Uid, u16)> =
-            row.into_iter().filter(|(_, w)| *w > 0).map(|(u, w)| (Uid::new(u), w)).collect();
-        row.sort_unstable_by_key(|(u, _)| *u);
-        Ok(row)
+        let read = async {
+            let at = self.at().await?;
+            let api = spec501::storage().subtensor_module();
+            let row = fetch(self.checks, &at, api.weights(), (index(n), uid.get())).await?;
+            let mut row: Vec<(Uid, u16)> =
+                row.into_iter().filter(|(_, w)| *w > 0).map(|(u, w)| (Uid::new(u), w)).collect();
+            row.sort_unstable_by_key(|(u, _)| *u);
+            Ok(row)
+        };
+        with_deadline(read, READ_WAIT).await
     }
 
     async fn pending_server_emission(&self, n: Netuid) -> Result<u64, ClientError> {
-        let at = self.at().await?;
-        let api = spec501::storage().subtensor_module();
-        Ok(fetch(self.checks, &at, api.pending_server_emission(), (netuid(n),)).await?.0)
+        let read = async {
+            let at = self.at().await?;
+            let api = spec501::storage().subtensor_module();
+            Ok(fetch(self.checks, &at, api.pending_server_emission(), (netuid(n),)).await?.0)
+        };
+        with_deadline(read, READ_WAIT).await
     }
 
     async fn drand_round(&self) -> Result<u64, ClientError> {
-        let at = self.at().await?;
-        fetch(self.checks, &at, spec501::storage().drand().last_stored_round(), ()).await
+        let read = async {
+            let at = self.at().await?;
+            fetch(self.checks, &at, spec501::storage().drand().last_stored_round(), ()).await
+        };
+        with_deadline(read, READ_WAIT).await
     }
 
     async fn set_weights(&self, n: Netuid, row: &WeightRow) -> Result<Landed, ClientError> {
@@ -696,31 +727,43 @@ impl ChainClient for LiveChain {
     }
 
     async fn drand_round_at(&self, block: Block) -> Result<u64, ClientError> {
-        let at = self.at_block(block.get()).await?;
-        fetch(self.checks, &at, spec501::storage().drand().last_stored_round(), ()).await
+        let read = async {
+            let at = self.at_block(block.get()).await?;
+            fetch(self.checks, &at, spec501::storage().drand().last_stored_round(), ()).await
+        };
+        with_deadline(read, READ_WAIT).await
     }
 
     async fn tip(&self) -> Result<Head, ClientError> {
-        // The best header as the node reports it. Not the best-block stream's first item: on
-        // chainHead_v1 that is a finalized block (Codex pass 4).
-        let header = self.rpc.chain_get_header(None).await.map_err(unavailable)?;
-        let number = header.ok_or(ClientError::Unavailable)?.number;
-        let at = self.fit(self.api.at_block(number).await.map_err(unavailable)?)?;
-        let now = fetch(self.checks, &at, spec501::storage().timestamp().now(), ()).await?;
-        Ok(Head { block: Block::new(at.block_number()), timestamp_ms: now })
+        let read = async {
+            // The best header as the node reports it. Not the best-block stream's first item: on
+            // chainHead_v1 that is a finalized block (Codex pass 4).
+            let header = self.rpc.chain_get_header(None).await.map_err(unavailable)?;
+            let number = header.ok_or(ClientError::Unavailable)?.number;
+            let at = self.fit(self.api.at_block(number).await.map_err(unavailable)?)?;
+            let now = fetch(self.checks, &at, spec501::storage().timestamp().now(), ()).await?;
+            Ok(Head { block: Block::new(at.block_number()), timestamp_ms: now })
+        };
+        with_deadline(read, READ_WAIT).await
     }
 
     async fn last_epoch_at(&self, n: Netuid, block: Block) -> Result<Block, ClientError> {
-        let at = self.at_block(block.get()).await?;
-        let api = spec501::storage().subtensor_module();
-        Ok(Block::new(
-            fetch(self.checks, &at, api.last_mechansim_step_block(), (netuid(n),)).await?,
-        ))
+        let read = async {
+            let at = self.at_block(block.get()).await?;
+            let api = spec501::storage().subtensor_module();
+            Ok(Block::new(
+                fetch(self.checks, &at, api.last_mechansim_step_block(), (netuid(n),)).await?,
+            ))
+        };
+        with_deadline(read, READ_WAIT).await
     }
 
     async fn timestamp_at(&self, block: Block) -> Result<u64, ClientError> {
-        let at = self.at_block(block.get()).await?;
-        fetch(self.checks, &at, spec501::storage().timestamp().now(), ()).await
+        let read = async {
+            let at = self.at_block(block.get()).await?;
+            fetch(self.checks, &at, spec501::storage().timestamp().now(), ()).await
+        };
+        with_deadline(read, READ_WAIT).await
     }
 
     async fn commit_row(
@@ -734,18 +777,21 @@ impl ChainClient for LiveChain {
     }
 
     async fn metagraph_at(&self, n: Netuid, block: Block) -> Result<Metagraph, ClientError> {
-        let at = self.at_block(block.get()).await?;
-        let api = spec501::storage().subtensor_module();
-        let owner = fetch(self.checks, &at, api.subnet_owner(), (netuid(n),)).await?;
-        let owner_hotkey = self.owner_hotkey(&at, n).await?;
-        let neurons = self.neurons(&at, n).await?;
-        Ok(Metagraph {
-            netuid: n,
-            block: Block::new(at.block_number()),
-            owner_coldkey: Coldkey::from_public_key(owner.0),
-            owner_hotkey,
-            neurons,
-        })
+        let read = async {
+            let at = self.at_block(block.get()).await?;
+            let api = spec501::storage().subtensor_module();
+            let owner = fetch(self.checks, &at, api.subnet_owner(), (netuid(n),)).await?;
+            let owner_hotkey = self.owner_hotkey(&at, n).await?;
+            let neurons = self.neurons(&at, n).await?;
+            Ok(Metagraph {
+                netuid: n,
+                block: Block::new(at.block_number()),
+                owner_coldkey: Coldkey::from_public_key(owner.0),
+                owner_hotkey,
+                neurons,
+            })
+        };
+        with_deadline(read, METAGRAPH_WAIT).await
     }
 
     async fn pending_server_emission_at(
@@ -753,16 +799,22 @@ impl ChainClient for LiveChain {
         n: Netuid,
         block: Block,
     ) -> Result<u64, ClientError> {
-        let at = self.at_block(block.get()).await?;
-        let api = spec501::storage().subtensor_module();
-        Ok(fetch(self.checks, &at, api.pending_server_emission(), (netuid(n),)).await?.0)
+        let read = async {
+            let at = self.at_block(block.get()).await?;
+            let api = spec501::storage().subtensor_module();
+            Ok(fetch(self.checks, &at, api.pending_server_emission(), (netuid(n),)).await?.0)
+        };
+        with_deadline(read, READ_WAIT).await
     }
 
     async fn moving_price_at(&self, n: Netuid, block: Block) -> Result<u128, ClientError> {
-        let at = self.at_block(block.get()).await?;
-        let api = spec501::storage().subtensor_module();
-        let price = fetch(self.checks, &at, api.subnet_moving_price(), (netuid(n),)).await?;
-        u128::try_from(price.bits).map_err(|_| ClientError::Decode("negative moving price"))
+        let read = async {
+            let at = self.at_block(block.get()).await?;
+            let api = spec501::storage().subtensor_module();
+            let price = fetch(self.checks, &at, api.subnet_moving_price(), (netuid(n),)).await?;
+            u128::try_from(price.bits).map_err(|_| ClientError::Decode("negative moving price"))
+        };
+        with_deadline(read, READ_WAIT).await
     }
 
     async fn weights_at(
@@ -771,13 +823,16 @@ impl ChainClient for LiveChain {
         uid: Uid,
         block: Block,
     ) -> Result<Vec<(Uid, u16)>, ClientError> {
-        let at = self.at_block(block.get()).await?;
-        let api = spec501::storage().subtensor_module();
-        let row = fetch(self.checks, &at, api.weights(), (index(n), uid.get())).await?;
-        let mut row: Vec<(Uid, u16)> =
-            row.into_iter().filter(|(_, w)| *w > 0).map(|(u, w)| (Uid::new(u), w)).collect();
-        row.sort_unstable_by_key(|(u, _)| *u);
-        Ok(row)
+        let read = async {
+            let at = self.at_block(block.get()).await?;
+            let api = spec501::storage().subtensor_module();
+            let row = fetch(self.checks, &at, api.weights(), (index(n), uid.get())).await?;
+            let mut row: Vec<(Uid, u16)> =
+                row.into_iter().filter(|(_, w)| *w > 0).map(|(u, w)| (Uid::new(u), w)).collect();
+            row.sort_unstable_by_key(|(u, _)| *u);
+            Ok(row)
+        };
+        with_deadline(read, READ_WAIT).await
     }
 
     async fn miner_emission_at(
@@ -785,21 +840,24 @@ impl ChainClient for LiveChain {
         n: Netuid,
         block: Block,
     ) -> Result<Option<Vec<u64>>, ClientError> {
-        use spec501::subtensor_module::events::IncentiveAlphaEmittedToMiners;
-        let at = self.at_block(block.get()).await?;
-        let events = at.events().fetch().await.map_err(unavailable)?;
-        let mut found = None;
-        for event in events.find::<IncentiveAlphaEmittedToMiners>() {
-            let event = event.map_err(|_| ClientError::Decode("miner emission event"))?;
-            if event.netuid.0 != index(n).0 {
-                continue;
+        let read = async {
+            use spec501::subtensor_module::events::IncentiveAlphaEmittedToMiners;
+            let at = self.at_block(block.get()).await?;
+            let events = at.events().fetch().await.map_err(unavailable)?;
+            let mut found = None;
+            for event in events.find::<IncentiveAlphaEmittedToMiners>() {
+                let event = event.map_err(|_| ClientError::Decode("miner emission event"))?;
+                if event.netuid.0 != index(n).0 {
+                    continue;
+                }
+                if found.is_some() || event.emissions.len() > NEURONS_MAX {
+                    return Err(ClientError::Decode("miner emission event"));
+                }
+                found = Some(event.emissions.iter().map(|alpha| alpha.0).collect());
             }
-            if found.is_some() || event.emissions.len() > NEURONS_MAX {
-                return Err(ClientError::Decode("miner emission event"));
-            }
-            found = Some(event.emissions.iter().map(|alpha| alpha.0).collect());
-        }
-        Ok(found)
+            Ok(found)
+        };
+        with_deadline(read, READ_WAIT).await
     }
 
     async fn hotkey_alpha_at(
@@ -808,10 +866,13 @@ impl ChainClient for LiveChain {
         hotkey: &Hotkey,
         block: Block,
     ) -> Result<u64, ClientError> {
-        let at = self.at_block(block.get()).await?;
-        let api = spec501::storage().subtensor_module();
-        let account = subxt::utils::AccountId32(*hotkey.public_key());
-        Ok(fetch(self.checks, &at, api.total_hotkey_alpha(), (account, netuid(n))).await?.0)
+        let read = async {
+            let at = self.at_block(block.get()).await?;
+            let api = spec501::storage().subtensor_module();
+            let account = subxt::utils::AccountId32(*hotkey.public_key());
+            Ok(fetch(self.checks, &at, api.total_hotkey_alpha(), (account, netuid(n))).await?.0)
+        };
+        with_deadline(read, READ_WAIT).await
     }
 
     async fn last_update_at(
@@ -820,18 +881,24 @@ impl ChainClient for LiveChain {
         uid: Uid,
         block: Block,
     ) -> Result<Block, ClientError> {
-        // The tip only: recent, the main node holds it.
-        let at = self.fit(self.api.at_block(block.get()).await.map_err(unavailable)?)?;
-        let api = spec501::storage().subtensor_module();
-        let updates = fetch(self.checks, &at, api.last_update(), (index(n),)).await?;
-        Ok(Block::new(updates.get(usize::from(uid.get())).copied().unwrap_or(0)))
+        let read = async {
+            // The tip only: recent, the main node holds it.
+            let at = self.fit(self.api.at_block(block.get()).await.map_err(unavailable)?)?;
+            let api = spec501::storage().subtensor_module();
+            let updates = fetch(self.checks, &at, api.last_update(), (index(n),)).await?;
+            Ok(Block::new(updates.get(usize::from(uid.get())).copied().unwrap_or(0)))
+        };
+        with_deadline(read, READ_WAIT).await
     }
 
     async fn last_update(&self, n: Netuid, uid: Uid) -> Result<Block, ClientError> {
-        let at = self.at().await?;
-        let api = spec501::storage().subtensor_module();
-        let updates = fetch(self.checks, &at, api.last_update(), (index(n),)).await?;
-        Ok(Block::new(updates.get(usize::from(uid.get())).copied().unwrap_or(0)))
+        let read = async {
+            let at = self.at().await?;
+            let api = spec501::storage().subtensor_module();
+            let updates = fetch(self.checks, &at, api.last_update(), (index(n),)).await?;
+            Ok(Block::new(updates.get(usize::from(uid.get())).copied().unwrap_or(0)))
+        };
+        with_deadline(read, READ_WAIT).await
     }
 
     async fn revealed_row_at(
@@ -840,27 +907,30 @@ impl ChainClient for LiveChain {
         who: &Hotkey,
         block: Block,
     ) -> Result<Option<Vec<(Uid, u16)>>, ClientError> {
-        use spec501::subtensor_module::events::TimelockedWeightsRevealed;
-        let at = self.at_block(block.get()).await?;
-        let events = at.events().fetch().await.map_err(unavailable)?;
-        let ours = *who.public_key();
-        let mut opened = false;
-        for event in events.find::<TimelockedWeightsRevealed>() {
-            let event = event.map_err(|_| ClientError::Decode("reveal event"))?;
-            opened |= event.0.0 == n.get() && event.1.0 == ours;
-        }
-        if !opened {
-            return Ok(None);
-        }
-        let graph = spec501::storage().subtensor_module();
-        let uid =
-            fetch(self.checks, &at, graph.uids(), (netuid(n), subxt::utils::AccountId32(ours)))
-                .await?;
-        let row = fetch(self.checks, &at, graph.weights(), (index(n), uid)).await?;
-        let mut row: Vec<(Uid, u16)> =
-            row.into_iter().filter(|(_, w)| *w > 0).map(|(u, w)| (Uid::new(u), w)).collect();
-        row.sort_unstable_by_key(|(u, _)| *u);
-        Ok(Some(row))
+        let read = async {
+            use spec501::subtensor_module::events::TimelockedWeightsRevealed;
+            let at = self.at_block(block.get()).await?;
+            let events = at.events().fetch().await.map_err(unavailable)?;
+            let ours = *who.public_key();
+            let mut opened = false;
+            for event in events.find::<TimelockedWeightsRevealed>() {
+                let event = event.map_err(|_| ClientError::Decode("reveal event"))?;
+                opened |= event.0.0 == n.get() && event.1.0 == ours;
+            }
+            if !opened {
+                return Ok(None);
+            }
+            let graph = spec501::storage().subtensor_module();
+            let uid =
+                fetch(self.checks, &at, graph.uids(), (netuid(n), subxt::utils::AccountId32(ours)))
+                    .await?;
+            let row = fetch(self.checks, &at, graph.weights(), (index(n), uid)).await?;
+            let mut row: Vec<(Uid, u16)> =
+                row.into_iter().filter(|(_, w)| *w > 0).map(|(u, w)| (Uid::new(u), w)).collect();
+            row.sort_unstable_by_key(|(u, _)| *u);
+            Ok(Some(row))
+        };
+        with_deadline(read, READ_WAIT).await
     }
 }
 
@@ -877,6 +947,19 @@ mod tests {
         assert_eq!(cut, Err(ClientError::Unavailable));
         let quick = with_deadline(async { Ok::<u8, ClientError>(7) }, FINALIZE_WAIT).await;
         assert_eq!(quick, Ok(7));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_past_its_deadline_is_an_outage() {
+        // `Unavailable` is the one chain error the signer counts as an outage and reconnects on.
+        for limit in [READ_WAIT, METAGRAPH_WAIT] {
+            let asked = tokio::time::Instant::now();
+            let never = std::future::pending::<Result<u8, ClientError>>();
+            assert_eq!(with_deadline(never, limit).await, Err(ClientError::Unavailable));
+            assert_eq!(asked.elapsed(), limit);
+        }
+        // A tick's worst case is a sum of these: a write outlasts a read, a metagraph a read.
+        assert!(READ_WAIT < FINALIZE_WAIT && READ_WAIT < METAGRAPH_WAIT);
     }
 
     #[test]
