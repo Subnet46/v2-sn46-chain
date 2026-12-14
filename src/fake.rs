@@ -51,11 +51,15 @@ type RowHistory = Vec<(u64, Vec<(Uid, u16)>)>;
 /// The neurons and the owner hotkey from a block on (`set_stake`, `set_owner_hotkey`).
 type Snapshot = (u64, Vec<Neuron>, Option<Hotkey>);
 
+/// A runtime from a block on, and the item it changed if it changed one the client uses.
+type Upgrade = (u64, Runtime, Option<&'static str>);
+
 #[derive(Debug)]
 struct State {
+    /// The runtime until the first upgrade.
     runtime: Runtime,
-    /// The item the runtime's last upgrade changed, if it changed one the client uses.
-    changed: Option<&'static str>,
+    /// Every upgrade, oldest first.
+    upgrades: Vec<Upgrade>,
     block: u64,
     params: SubnetParams,
     owner_coldkey: Coldkey,
@@ -67,16 +71,19 @@ struct State {
     weights: BTreeMap<Uid, Vec<(Uid, u16)>>,
     /// Every row stored, per UID, as (block, row), oldest first.
     rows: BTreeMap<Uid, RowHistory>,
-    last_update: BTreeMap<Uid, u64>,
+    /// `LastUpdate`: every block a UID's write counted at, oldest first.
+    last_update: BTreeMap<Uid, Vec<u64>>,
     commits: Vec<Commit>,
-    /// Drand rounds the chain lags behind real time (its off-chain worker).
-    drand_lag: u64,
+    /// Drand rounds the chain lags behind real time (its off-chain worker), from each block on,
+    /// as (block, rounds), oldest first.
+    drand_lags: Vec<(u64, u64)>,
     /// Blocks the finalized head lags the tip (`head` reads finalized, `tip` the best block).
     finality_lag: u64,
     /// Every epoch block so far, oldest first.
     epochs: Vec<u64>,
-    /// Every tempo and the block it took effect, oldest first.
-    tempos: Vec<(u64, u16)>,
+    /// The subnet's settings (tempo, mode, commit-reveal, rate limit, reveal period) from each
+    /// block on, oldest first: a read at an earlier block sees those it had then, not the tip's.
+    settings: Vec<(u64, SubnetParams)>,
     /// Blocks the next due epoch is held back (the per-block epoch cap).
     defer: u64,
     pending_server_emission: u64,
@@ -152,24 +159,26 @@ impl FakeChain {
         let block = subnet.params.last_epoch_block.get();
         let state = State {
             runtime: subnet.runtime,
-            changed: None,
+            upgrades: Vec::new(),
             block,
             params: subnet.params,
             owner_coldkey: subnet.owner_coldkey,
             owner_hotkey: None,
-            snapshots: vec![(block, subnet.neurons.clone(), None)],
+            // Each history starts at block 0, before the fake's first block: a change made at
+            // that block does not reach the blocks a lagging finalized head still reads.
+            snapshots: vec![(0, subnet.neurons.clone(), None)],
             neurons: subnet.neurons,
             weights: BTreeMap::new(),
             rows: BTreeMap::new(),
             last_update: BTreeMap::new(),
             commits: Vec::new(),
-            drand_lag: 1,
+            drand_lags: vec![(0, 1)],
             finality_lag: 0,
             epochs: vec![block],
-            tempos: vec![(block, subnet.params.tempo)],
+            settings: vec![(0, subnet.params)],
             defer: 0,
             pending_server_emission: 0,
-            moving_price: vec![(block, ONE_TAO_PER_ALPHA)],
+            moving_price: vec![(0, ONE_TAO_PER_ALPHA)],
             alpha: BTreeMap::new(),
             emission_per_block: subnet.emission_per_block,
             emissions: BTreeMap::new(),
@@ -226,7 +235,7 @@ impl FakeChain {
     /// The row Yuma pays for `uid` now: `None` when it has none or it is past the cutoff.
     pub fn counted_row(&self, uid: Uid) -> Option<Vec<(Uid, u16)>> {
         let s = lock(&self.state);
-        let updated = *s.last_update.get(&uid)?;
+        let updated = updated_by(&s, uid, s.block)?;
         let age = s.block.saturating_sub(updated);
         if s.params.mode == ConsensusMode::Yuma && age > s.params.activity_cutoff_blocks {
             return None;
@@ -238,9 +247,12 @@ impl FakeChain {
         let mut s = lock(&self.state);
         s.params.mode = mode;
         s.params.commit_reveal = commit_reveal;
+        note_settings(&mut s);
     }
     pub fn set_rate_limit(&self, blocks: u64) {
-        lock(&self.state).params.weights_rate_limit = blocks;
+        let mut s = lock(&self.state);
+        s.params.weights_rate_limit = blocks;
+        note_settings(&mut s);
     }
     pub fn set_available(&self, available: bool) {
         lock(&self.state).available = available;
@@ -271,15 +283,20 @@ impl FakeChain {
         lock(&self.state).archive = true;
         self
     }
-    /// A runtime upgrade to `runtime`, changing `changed` among the items the client uses.
+    /// A runtime upgrade to `runtime` from the current block on, changing `changed` among the
+    /// items the client uses. Earlier blocks keep the runtime they had.
     pub fn upgrade(&self, runtime: Runtime, changed: Option<&'static str>) {
-        let mut state = lock(&self.state);
-        state.runtime = runtime;
-        state.changed = changed;
+        let mut s = lock(&self.state);
+        let block = s.block;
+        s.upgrades.retain(|(at, _, _)| *at != block);
+        s.upgrades.push((block, runtime, changed));
     }
     /// How many drand rounds the chain's store lags behind real time.
     pub fn set_drand_lag(&self, rounds: u64) {
-        lock(&self.state).drand_lag = rounds;
+        let mut s = lock(&self.state);
+        let block = s.block;
+        s.drand_lags.retain(|(at, _)| *at != block);
+        s.drand_lags.push((block, rounds));
     }
     /// Hold the next due epoch back by `blocks` (the per-block epoch cap, experiment P).
     pub fn defer_next_epoch(&self, blocks: u64) {
@@ -288,13 +305,14 @@ impl FakeChain {
     /// A new tempo from the current block (the owner's call).
     pub fn set_tempo(&self, tempo: u16) {
         let mut s = lock(&self.state);
-        let block = s.block;
-        s.tempos.push((block, tempo));
         s.params.tempo = tempo;
+        note_settings(&mut s);
     }
     /// `RevealPeriodEpochs`.
     pub fn set_reveal_period(&self, epochs: u64) {
-        lock(&self.state).params.reveal_period_epochs = epochs;
+        let mut s = lock(&self.state);
+        s.params.reveal_period_epochs = epochs;
+        note_settings(&mut s);
     }
     /// How many blocks after its epoch a boundary's reveals land.
     pub fn set_reveal_lag(&self, blocks: u64) {
@@ -332,6 +350,13 @@ impl FakeChain {
     }
 }
 
+/// Records the subnet's settings as they are from the current block on.
+fn note_settings(s: &mut State) {
+    let (block, params) = (s.block, s.params);
+    s.settings.retain(|(at, _)| *at != block);
+    s.settings.push((block, params));
+}
+
 /// Records the neurons and the owner hotkey as they are from the current block on.
 fn snapshot(s: &mut State) {
     let (block, neurons, owner) = (s.block, s.neurons.clone(), s.owner_hotkey);
@@ -346,36 +371,46 @@ fn timestamp_of(block: u64) -> u64 {
 /// The newest round the chain had stored at `block`: what quicknet had published by then, less
 /// the chain's lag.
 fn drand_round_at(s: &State, block: u64) -> u64 {
-    crate::reveal::published_round(timestamp_of(block)).saturating_sub(s.drand_lag)
-}
-
-/// What a reader at the finalized head sees, as the live client reads.
-fn drand_round(s: &State) -> u64 {
-    drand_round_at(s, finalized(s))
+    let lag = s.drand_lags.iter().rev().find(|(at, _)| *at <= block).map_or(0, |(_, lag)| *lag);
+    crate::reveal::published_round(timestamp_of(block)).saturating_sub(lag)
 }
 
 fn finalized(s: &State) -> u64 {
     s.block.saturating_sub(s.finality_lag)
 }
 
-/// What every read and write meets first: a node out of reach, or a runtime that changed an
-/// item the client uses (as `LiveChain` refuses every block of such a runtime).
-fn gate(s: &State) -> Result<(), ClientError> {
+/// The runtime of `block` and the item it changed, if any.
+fn runtime_at(s: &State, block: u64) -> (Runtime, Option<&'static str>) {
+    let then = s.upgrades.iter().rev().find(|(at, _, _)| *at <= block);
+    then.map_or((s.runtime, None), |(_, runtime, changed)| (*runtime, *changed))
+}
+
+/// What a read or write at `block` meets first: a node out of reach, or a runtime that changed
+/// an item the client uses (as `LiveChain::fit` refuses every block of such a runtime, and only
+/// those).
+fn gate(s: &State, block: u64) -> Result<(), ClientError> {
     if !s.available {
         return Err(ClientError::Unavailable);
     }
-    s.changed.map_or(Ok(()), |item| {
-        Err(ClientError::RuntimeMismatch { got: s.runtime.spec_version, item })
+    let (runtime, changed) = runtime_at(s, block);
+    changed.map_or(Ok(()), |item| {
+        Err(ClientError::RuntimeMismatch { got: runtime.spec_version, item })
     })
 }
 
 /// Whether the node the client would ask still holds the state at `block`: the archive when
 /// there is one and the block is old against `seen_head`, the highest head the client has read
-/// (`LiveChain::reader`), else the node itself, which prunes behind the head the chain is at.
+/// (`LiveChain::reader`), else the node itself.
 fn held(s: &State, block: u64, seen_head: u64) -> Result<(), ClientError> {
     if s.archive && block.saturating_add(RECENT_BLOCKS) < seen_head {
         return Ok(());
     }
+    held_by_node(s, block)
+}
+
+/// Whether the node itself still holds the state at `block`: it prunes behind the head the chain
+/// is at.
+fn held_by_node(s: &State, block: u64) -> Result<(), ClientError> {
     match s.kept_blocks {
         Some(kept) if block.saturating_add(kept) < finalized(s) => Err(ClientError::Unavailable),
         _ => Ok(()),
@@ -396,9 +431,8 @@ fn counting_row(s: &State) -> Option<Vec<(Uid, u16)>> {
         ConsensusMode::Null => graph.stake_leader()?,
         ConsensusMode::Yuma => {
             let fresh = |n: &&Neuron| {
-                s.last_update.get(&n.uid).is_some_and(|at| {
-                    s.block.saturating_sub(*at) <= s.params.activity_cutoff_blocks
-                })
+                updated_by(s, n.uid, s.block)
+                    .is_some_and(|at| s.block.saturating_sub(at) <= s.params.activity_cutoff_blocks)
             };
             let permitted = graph.neurons.iter().filter(|n| n.validator_permit).filter(fresh);
             permitted.max_by_key(|n| (n.stake_rao, std::cmp::Reverse(n.uid)))?.uid
@@ -469,6 +503,34 @@ fn add_alpha(s: &mut State, hotkey: Hotkey, block: u64, rao: u64) {
     history.push((block, before.saturating_add(rao)));
 }
 
+/// `LastUpdate` of `uid` as of `block`: its last write by then, if any.
+fn updated_by(s: &State, uid: Uid, block: u64) -> Option<u64> {
+    s.last_update.get(&uid)?.iter().rev().find(|at| **at <= block).copied()
+}
+
+/// The rows `uid` had stored by `block`, oldest first.
+fn rows_by(s: &State, uid: Uid, block: u64) -> &[(u64, Vec<(Uid, u16)>)] {
+    let history = s.rows.get(&uid).map_or(&[][..], Vec::as_slice);
+    let until = history.partition_point(|(at, _)| *at <= block);
+    history.get(..until).unwrap_or(&[])
+}
+
+/// What had collected for the miners at `block`: every block's emission since the last epoch.
+fn pending_at(s: &State, block: u64) -> u64 {
+    // A block before the fake's first epoch has collected nothing the fake knows of: not every
+    // block since genesis.
+    let last = s.epochs.iter().rev().find(|e| **e <= block).or(s.epochs.first());
+    s.emission_per_block.saturating_mul(block.saturating_sub(last.copied().unwrap_or(block)))
+}
+
+/// The metagraph as of `block`: the neurons and owner hotkey as the last change at or before it
+/// left them (Codex pass 1).
+fn metagraph_at(s: &State, block: u64) -> Metagraph {
+    let then = s.snapshots.iter().rev().find(|(at, _, _)| *at <= block);
+    let (_, neurons, owner_hotkey) = then.cloned().unwrap_or_default();
+    Metagraph { block: Block::new(block), neurons, owner_hotkey, ..metagraph_of(s) }
+}
+
 /// Stores `row` as `uid`'s, remembering when.
 fn store_row(s: &mut State, uid: Uid, row: Vec<(Uid, u16)>, block: u64) {
     s.weights.insert(uid, row.clone());
@@ -521,7 +583,7 @@ fn apply_due_reveals(s: &mut State) {
     for (_, commit) in due {
         store_row(s, commit.uid, commit.row.clone(), block);
         s.revealed.insert((block, commit.uid), commit.row.clone());
-        s.last_update.insert(commit.uid, block);
+        s.last_update.entry(commit.uid).or_default().push(block);
         let events = s.events.entry(block).or_default();
         events.push(Event::Revealed { uid: commit.uid });
         events.push(Event::WeightsSet { uid: commit.uid });
@@ -529,10 +591,16 @@ fn apply_due_reveals(s: &mut State) {
 }
 
 impl FakeClient {
-    fn read<T>(&self, f: impl FnOnce(&State) -> Result<T, ClientError>) -> Result<T, ClientError> {
+    /// A read at the finalized head, as the live client's reads without a block are: `f` is
+    /// given that block and answers with the state as of it, never the tip's, which may already
+    /// be under a runtime this read was not checked against.
+    fn read<T>(
+        &self,
+        f: impl FnOnce(&State, u64) -> Result<T, ClientError>,
+    ) -> Result<T, ClientError> {
         let s = lock(&self.state);
         self.head_gate(&s)?;
-        f(&s)
+        f(&s, finalized(&s))
     }
 
     /// What a read or write at the finalized head meets first. A node that answers shows the
@@ -541,19 +609,19 @@ impl FakeClient {
         if s.available {
             self.seen_head.fetch_max(finalized(s), Ordering::Relaxed);
         }
-        gate(s)
+        gate(s, finalized(s))
     }
 
-    /// A read of the state at `block`, which the node must still hold. No read of the head: it
-    /// does not move what the client takes for recent.
+    /// A read of the state at `block`, which the node must still hold, under that block's
+    /// runtime. No read of the head: it does not move what the client takes for recent.
     fn read_at<T>(
         &self,
         block: Block,
         f: impl FnOnce(&State) -> Result<T, ClientError>,
     ) -> Result<T, ClientError> {
         let s = lock(&self.state);
-        gate(&s)?;
         held(&s, block.get(), self.seen_head.load(Ordering::Relaxed))?;
+        gate(&s, block.get())?;
         f(&s)
     }
 
@@ -563,7 +631,7 @@ impl FakeClient {
 
     /// The checks subtensor runs before a row from `uid` is accepted, plain or committed.
     fn admit(s: &State, uid: Uid) -> Result<(), ClientError> {
-        let last = s.last_update.get(&uid).copied();
+        let last = updated_by(s, uid, s.block);
         let limit = s.params.weights_rate_limit;
         if last.is_some_and(|at| s.block.saturating_sub(at) < limit) {
             return Err(ClientError::Refused(Refusal::TooFast));
@@ -590,8 +658,8 @@ fn params_at(s: &State, netuid: Netuid, block: u64) -> Result<SubnetParams, Clie
         return Err(ClientError::NoSubnet);
     }
     let last = s.epochs.iter().rev().find(|e| **e <= block).copied().unwrap_or(0);
-    let tempo = s.tempos.iter().rev().find(|(at, _)| *at <= block).map_or(s.params.tempo, |t| t.1);
-    Ok(SubnetParams { last_epoch_block: Block::new(last), tempo, ..s.params })
+    let then = s.settings.iter().rev().find(|(at, _)| *at <= block).map_or(s.params, |t| t.1);
+    Ok(SubnetParams { last_epoch_block: Block::new(last), ..then })
 }
 
 fn metagraph_of(s: &State) -> Metagraph {
@@ -606,27 +674,23 @@ fn metagraph_of(s: &State) -> Metagraph {
 
 impl ChainClient for FakeClient {
     async fn runtime(&self) -> Result<Runtime, ClientError> {
-        self.read(|s| Ok(s.runtime))
+        self.read(|s, head| Ok(runtime_at(s, head).0))
     }
     async fn head(&self) -> Result<Head, ClientError> {
-        self.read(|s| {
-            let block = finalized(s);
-            Ok(Head { block: Block::new(block), timestamp_ms: timestamp_of(block) })
-        })
+        self.read(|_, head| Ok(Head { block: Block::new(head), timestamp_ms: timestamp_of(head) }))
     }
     async fn subnet(&self, netuid: Netuid) -> Result<SubnetParams, ClientError> {
-        // As of the finalized head, like the live client.
-        self.read(|s| params_at(s, netuid, finalized(s)))
+        self.read(|s, head| params_at(s, netuid, head))
     }
     async fn subnet_at(&self, netuid: Netuid, block: Block) -> Result<SubnetParams, ClientError> {
         self.read_at(block, |s| params_at(s, netuid, block.get()))
     }
     async fn metagraph(&self, netuid: Netuid) -> Result<Metagraph, ClientError> {
-        self.read(|s| {
+        self.read(|s, head| {
             if netuid != s.params.netuid {
                 return Err(ClientError::NoSubnet);
             }
-            Ok(metagraph_of(s))
+            Ok(metagraph_at(s, head))
         })
     }
     async fn weights(&self, netuid: Netuid, uid: Uid) -> Result<Vec<(Uid, u16)>, ClientError> {
@@ -635,25 +699,24 @@ impl ChainClient for FakeClient {
         if netuid != s.params.netuid {
             return Err(ClientError::NoSubnet);
         }
-        if s.stale_weight_reads > 0 {
-            s.stale_weight_reads = s.stale_weight_reads.saturating_sub(1);
-            let history = s.rows.get(&uid).map_or(&[][..], Vec::as_slice);
-            let before = history.len().checked_sub(2).and_then(|i| history.get(i));
-            return Ok(before.map(|(_, row)| row.clone()).unwrap_or_default());
-        }
-        Ok(s.weights.get(&uid).cloned().unwrap_or_default())
+        // The rows the finalized head holds: a write is read here once it is finalized.
+        let stale = s.stale_weight_reads > 0;
+        s.stale_weight_reads = s.stale_weight_reads.saturating_sub(1);
+        let history = rows_by(&s, uid, finalized(&s));
+        let read = history.len().checked_sub(if stale { 2 } else { 1 });
+        Ok(read.and_then(|i| history.get(i)).map(|(_, row)| row.clone()).unwrap_or_default())
     }
     async fn pending_server_emission(&self, netuid: Netuid) -> Result<u64, ClientError> {
-        self.read(|s| {
+        self.read(|s, head| {
             if netuid == s.params.netuid {
-                Ok(s.pending_server_emission)
+                Ok(pending_at(s, head))
             } else {
                 Err(ClientError::NoSubnet)
             }
         })
     }
     async fn drand_round(&self) -> Result<u64, ClientError> {
-        self.read(|s| Ok(drand_round(s)))
+        self.read(|s, head| Ok(drand_round_at(s, head)))
     }
     async fn set_weights(&self, netuid: Netuid, row: &WeightRow) -> Result<Landed, ClientError> {
         let mut s = lock(&self.state);
@@ -679,7 +742,7 @@ impl ChainClient for FakeClient {
         debug_assert_eq!(uids.len(), weights.len());
         let block = s.block;
         store_row(&mut s, uid, row.stored(), block);
-        s.last_update.insert(uid, block);
+        s.last_update.entry(uid).or_default().push(block);
         s.events.entry(block).or_default().push(Event::WeightsSet { uid });
         if s.lost_outcomes > 0 {
             s.lost_outcomes = s.lost_outcomes.saturating_sub(1);
@@ -692,9 +755,10 @@ impl ChainClient for FakeClient {
     }
 
     async fn tip(&self) -> Result<Head, ClientError> {
-        // The best header, which is no read of the finalized head.
+        // The best block, under its own runtime: an upgrade is met here before it is finalized.
+        // No read of the finalized head.
         let s = lock(&self.state);
-        gate(&s)?;
+        gate(&s, s.block)?;
         Ok(Head { block: Block::new(s.block), timestamp_ms: timestamp_of(s.block) })
     }
 
@@ -735,20 +799,16 @@ impl ChainClient for FakeClient {
         }
         s.commits.push(Commit { uid, row: row.stored(), round, missed: 0 });
         let block = s.block;
-        s.last_update.insert(uid, block);
+        s.last_update.entry(uid).or_default().push(block);
         Ok(Landed { block: Block::new(block) })
     }
 
     async fn metagraph_at(&self, netuid: Netuid, block: Block) -> Result<Metagraph, ClientError> {
-        // The neurons and owner hotkey as the last change at or before `block` left them.
         self.read_at(block, |s| {
             if netuid != s.params.netuid {
                 return Err(ClientError::NoSubnet);
             }
-            let then = s.snapshots.iter().rev().find(|(at, _, _)| *at <= block.get());
-            let (_, neurons, owner_hotkey) =
-                then.or(s.snapshots.first()).cloned().unwrap_or_default();
-            Ok(Metagraph { block, neurons, owner_hotkey, ..metagraph_of(s) })
+            Ok(metagraph_at(s, block.get()))
         })
     }
 
@@ -761,9 +821,7 @@ impl ChainClient for FakeClient {
             if netuid != s.params.netuid {
                 return Err(ClientError::NoSubnet);
             }
-            // Collected every block since the last epoch at or before `block`.
-            let last = s.epochs.iter().rev().find(|e| **e <= block.get()).copied().unwrap_or(0);
-            Ok(s.emission_per_block.saturating_mul(block.get().saturating_sub(last)))
+            Ok(pending_at(s, block.get()))
         })
     }
 
@@ -787,9 +845,7 @@ impl ChainClient for FakeClient {
             if netuid != s.params.netuid {
                 return Err(ClientError::NoSubnet);
             }
-            let history = s.rows.get(&uid).map_or(&[][..], Vec::as_slice);
-            let at = history.iter().rev().find(|(b, _)| *b <= block.get());
-            Ok(at.map(|(_, row)| row.clone()).unwrap_or_default())
+            Ok(rows_by(s, uid, block.get()).last().map(|(_, row)| row.clone()).unwrap_or_default())
         })
     }
 
@@ -823,12 +879,29 @@ impl ChainClient for FakeClient {
     }
 
     async fn last_update(&self, netuid: Netuid, uid: Uid) -> Result<Block, ClientError> {
-        self.read(|s| {
+        self.read(|s, head| {
             if netuid != s.params.netuid {
                 return Err(ClientError::NoSubnet);
             }
-            Ok(Block::new(s.last_update.get(&uid).copied().unwrap_or(0)))
+            Ok(Block::new(updated_by(s, uid, head).unwrap_or(0)))
         })
+    }
+
+    async fn last_update_at(
+        &self,
+        netuid: Netuid,
+        uid: Uid,
+        block: Block,
+    ) -> Result<Block, ClientError> {
+        // As the live client reads it: at `block` under its runtime, and from the node itself
+        // (the tip is recent), never the archive.
+        let s = lock(&self.state);
+        held_by_node(&s, block.get())?;
+        gate(&s, block.get())?;
+        if netuid != s.params.netuid {
+            return Err(ClientError::NoSubnet);
+        }
+        Ok(Block::new(updated_by(&s, uid, block.get()).unwrap_or(0)))
     }
 
     async fn revealed_row_at(

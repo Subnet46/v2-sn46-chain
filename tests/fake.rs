@@ -553,3 +553,146 @@ async fn the_archive_is_asked_only_for_blocks_the_client_calls_old() {
     assert_eq!(ours.timestamp_at(behind(recent)).await, Err(ClientError::Unavailable));
     assert!(ours.timestamp_at(behind(recent + 1)).await.is_ok(), "the archive holds it");
 }
+
+#[tokio::test]
+async fn a_read_before_an_upgrade_sees_the_old_runtime() {
+    let fake = chain(ConsensusMode::Null, false);
+    let ours = fake.client(hot(2));
+    fake.advance(10);
+    fake.upgrade(Runtime { spec_version: 498 }, Some("Weights"));
+    fake.advance(5);
+    let refused = ClientError::RuntimeMismatch { got: 498, item: "Weights" };
+    // The upgrade applies from its block, 1,010: older blocks are still read, under spec 497.
+    assert!(history_at(&ours, Block::new(1_009)).await.iter().all(Result::is_ok));
+    let after = history_at(&ours, Block::new(1_010)).await;
+    assert!(after.iter().all(|read| *read == Err(refused.clone())), "{after:?}");
+    assert_eq!(ours.head().await, Err(refused.clone()));
+    // A later upgrade that leaves the client's items alone is served; the blocks between are not.
+    fake.upgrade(Runtime { spec_version: 499 }, None);
+    assert_eq!(ours.runtime().await, Ok(Runtime { spec_version: 499 }));
+    assert_eq!(ours.timestamp_at(Block::new(1_014)).await, Err(refused));
+    assert!(ours.timestamp_at(Block::new(1_015)).await.is_ok());
+}
+
+#[tokio::test]
+async fn an_upgrade_reaches_the_tip_before_the_finalized_head() {
+    let fake = chain(ConsensusMode::Null, false);
+    let ours = fake.client(hot(2));
+    fake.set_finality_lag(3);
+    fake.advance(10);
+    fake.upgrade(Runtime { spec_version: 498 }, Some("Tempo"));
+    let refused = ClientError::RuntimeMismatch { got: 498, item: "Tempo" };
+    assert_eq!(ours.tip().await, Err(refused.clone()));
+    assert_eq!(ours.runtime().await, Ok(RUNTIME), "the finalized head is still before it");
+    assert!(ours.set_weights(NETUID, &row(ConsensusMode::Null)).await.is_ok());
+    fake.advance(3);
+    assert_eq!(ours.runtime().await, Err(refused.clone()));
+    assert_eq!(ours.set_weights(NETUID, &row(ConsensusMode::Null)).await, Err(refused));
+}
+
+#[tokio::test]
+async fn a_head_read_answers_with_the_finalized_head_it_was_checked_at() {
+    // The live client reads the head's state at the finalized block, under that block's runtime.
+    // The fake once checked the finalized runtime and answered with the tip's state: a graph
+    // labelled with a block whose own read it refused (Codex review).
+    let fake = chain(ConsensusMode::Null, false);
+    let (ours, uid) = (fake.client(hot(2)), Uid::new(1));
+    fake.set_finality_lag(3);
+    fake.advance(10);
+    // At the tip, 1,010: a stake, a row, and an upgrade that changes an item the client uses.
+    fake.set_stake(Uid::new(3), 77);
+    ours.set_weights(NETUID, &row(ConsensusMode::Null)).await.unwrap();
+    assert_eq!(ours.last_update_at(NETUID, uid, Block::new(1_010)).await, Ok(Block::new(1_010)));
+    fake.upgrade(Runtime { spec_version: 498 }, Some("Weights"));
+    let head = Block::new(1_007);
+    let graph = ours.metagraph(NETUID).await.unwrap();
+    assert_eq!(graph.block, head);
+    assert_eq!(graph.neuron(Uid::new(3)).unwrap().stake_rao, 0, "staked after that block");
+    assert_eq!(ours.metagraph_at(NETUID, graph.block).await, Ok(graph));
+    assert_eq!(ours.weights(NETUID, uid).await, Ok(vec![]), "the row is not finalized yet");
+    assert_eq!(ours.last_update(NETUID, uid).await, Ok(Block::new(0)));
+    let pending = ours.pending_server_emission(NETUID).await;
+    assert_eq!(pending, Ok(410 * 7), "seven blocks' emission, not ten");
+    assert_eq!(pending, ours.pending_server_emission_at(NETUID, head).await);
+    // Once the tip's block is finalized the head has its row, under that block's runtime, which
+    // this client refuses.
+    fake.advance(2);
+    assert_eq!(ours.weights(NETUID, uid).await, Ok(vec![]), "1,009");
+    fake.advance(1);
+    let refused = ClientError::RuntimeMismatch { got: 498, item: "Weights" };
+    assert_eq!(ours.weights(NETUID, uid).await, Err(refused.clone()));
+    assert_eq!(ours.metagraph(NETUID).await.map(|_| ()), Err(refused));
+}
+
+#[tokio::test]
+async fn last_update_at_reads_the_block_it_names() {
+    let fake = chain(ConsensusMode::Null, false);
+    let (ours, uid) = (fake.client(hot(2)), Uid::new(1));
+    fake.advance(5);
+    ours.set_weights(NETUID, &row(ConsensusMode::Null)).await.unwrap();
+    fake.advance(295);
+    assert_eq!(ours.last_update_at(NETUID, uid, Block::new(1_004)).await, Ok(Block::new(0)));
+    assert_eq!(ours.last_update_at(NETUID, uid, Block::new(1_005)).await, Ok(Block::new(1_005)));
+    // The live client reads it from the node itself (it asks for the tip), never the archive:
+    // behind the node's horizon it fails, where a read that goes to the archive is served.
+    fake.keep_blocks(128).with_archive();
+    assert_eq!(ours.head().await.unwrap().block, Block::new(1_300));
+    let pruned = Block::new(1_171);
+    assert!(ours.weights_at(NETUID, uid, pruned).await.is_ok(), "the archive holds it");
+    assert_eq!(ours.last_update_at(NETUID, uid, pruned).await, Err(ClientError::Unavailable));
+    assert_eq!(ours.last_update_at(NETUID, uid, Block::new(1_172)).await, Ok(Block::new(1_005)));
+    // The rate limit is judged at the tip: with the tip back under a runtime the client reads
+    // and the finalized head still under one it refuses, it is the tip's runtime that counts.
+    fake.set_finality_lag(3);
+    fake.upgrade(Runtime { spec_version: 498 }, Some("Weights"));
+    fake.advance(2);
+    fake.upgrade(Runtime { spec_version: 499 }, None);
+    fake.advance(1);
+    let refused = ClientError::RuntimeMismatch { got: 498, item: "Weights" };
+    assert_eq!(ours.head().await, Err(refused.clone()), "the finalized head, 1,300");
+    assert_eq!(ours.last_update(NETUID, uid).await, Err(refused.clone()));
+    assert_eq!(rate_limit_open(&ours, NETUID, uid).await, Ok(()));
+    assert_eq!(ours.last_update_at(NETUID, uid, Block::new(1_301)).await, Err(refused));
+}
+
+#[tokio::test]
+async fn a_lagging_head_reads_the_settings_and_the_graph_it_had() {
+    // Codex pass 2: with the finalized head behind the fake's first block, or behind a change,
+    // the head's reads gave the tip's settings, graph, pool and drand lag.
+    let fake = chain(ConsensusMode::Yuma, false);
+    let ours = fake.client(hot(2));
+    fake.set_finality_lag(3);
+    let before = ours.subnet(NETUID).await.unwrap();
+    let round = ours.drand_round().await.unwrap();
+    // All at the fake's first block, 1,000, with the head at 997.
+    fake.set_mode(ConsensusMode::Null, true);
+    fake.set_rate_limit(100);
+    fake.set_reveal_period(2);
+    fake.set_tempo(20);
+    fake.set_drand_lag(50);
+    fake.set_stake(Uid::new(3), 77);
+    fake.set_owner_hotkey(Some(hot(4)));
+    fake.set_moving_price(7);
+    fake.upgrade(Runtime { spec_version: 498 }, Some("Weights"));
+    assert_eq!(ours.head().await.unwrap().block, Block::new(997));
+    assert_eq!(ours.subnet(NETUID).await, Ok(before), "mode, commit-reveal, limit, period, tempo");
+    assert_eq!(ours.drand_round().await, Ok(round), "the lag of that block");
+    let graph = ours.metagraph(NETUID).await.unwrap();
+    assert_eq!((graph.neuron(Uid::new(3)).unwrap().stake_rao, graph.owner_hotkey), (0, None));
+    assert_eq!(ours.pending_server_emission(NETUID).await, Ok(0), "not 997 blocks of emission");
+    let price = ours.moving_price_at(NETUID, Block::new(999)).await;
+    assert_eq!(price, Ok(sn46_chain::fake::ONE_TAO_PER_ALPHA));
+    // The reads at a block agree, before the change and at it.
+    assert_eq!(ours.subnet_at(NETUID, Block::new(999)).await, Ok(before));
+    assert_eq!(ours.drand_round_at(Block::new(997)).await, Ok(round));
+    let refused = ClientError::RuntimeMismatch { got: 498, item: "Weights" };
+    assert_eq!(ours.subnet_at(NETUID, Block::new(1_000)).await, Err(refused));
+    // Once finalized, under a runtime the client reads, the head has them.
+    fake.upgrade(Runtime { spec_version: 499 }, None);
+    fake.advance(3);
+    let now = ours.subnet(NETUID).await.unwrap();
+    assert_eq!((now.mode, now.commit_reveal), (ConsensusMode::Null, true));
+    assert_eq!((now.weights_rate_limit, now.reveal_period_epochs, now.tempo), (100, 2, 20));
+    assert_eq!(ours.metagraph(NETUID).await.unwrap().owner_hotkey, Some(hot(4)));
+    assert!(ours.drand_round().await.unwrap() < round, "fifty rounds behind now");
+}
