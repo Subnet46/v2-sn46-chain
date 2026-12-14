@@ -3,11 +3,13 @@
 //! one hotkey; clients made from one `FakeChain` share its state.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use sn46_types::epoch::{ConsensusMode, WeightRow};
 use sn46_types::ids::{Block, Coldkey, Hotkey, Netuid, Uid};
 
+use crate::live::RECENT_BLOCKS;
 use crate::{
     ChainClient, ClientError, Head, Landed, Metagraph, Neuron, Refusal, Runtime, SubnetParams,
     row_lists,
@@ -105,6 +107,11 @@ struct State {
     /// The next this many head reads of `Weights` answer from a node one write behind (finney's
     /// load-balanced entrypoint, 5 Dec): the row before the last write.
     stale_weight_reads: u32,
+    /// Blocks behind the finalized head the node still holds state for (`keep_blocks`); `None`
+    /// keeps everything.
+    kept_blocks: Option<u64>,
+    /// Whether an archive node is configured (`with_archive`).
+    archive: bool,
 }
 
 /// The shared chain; make a client per signing hotkey with [`FakeChain::client`].
@@ -118,6 +125,9 @@ pub struct FakeChain {
 pub struct FakeClient {
     state: Arc<Mutex<State>>,
     signer: Hotkey,
+    /// The highest finalized head this client has read, as `LiveChain` keeps it: a block's age,
+    /// and so the node asked for it, is counted from there, not from where the chain is.
+    seen_head: Arc<AtomicU64>,
 }
 
 /// How to build a fake subnet.
@@ -172,12 +182,16 @@ impl FakeChain {
             unclean_rate_limit: false,
             lost_outcomes: 0,
             stale_weight_reads: 0,
+            kept_blocks: None,
+            archive: false,
         };
         Self { state: Arc::new(Mutex::new(state)) }
     }
 
     pub fn client(&self, signer: Hotkey) -> FakeClient {
-        FakeClient { state: Arc::clone(&self.state), signer }
+        // The live client reads the head when it connects.
+        let seen_head = Arc::new(AtomicU64::new(finalized(&lock(&self.state))));
+        FakeClient { state: Arc::clone(&self.state), signer, seen_head }
     }
 
     /// Walk `blocks` blocks, running every epoch boundary on the way.
@@ -242,6 +256,20 @@ impl FakeChain {
     /// The next `reads` head reads of `Weights` answer the row before the last write.
     pub fn stale_weight_reads(&self, reads: u32) {
         lock(&self.state).stale_weight_reads = reads;
+    }
+    /// The node prunes: it holds state for `blocks` blocks behind the finalized head, and a read
+    /// at an older block fails as the live client's does against such a node, `Unavailable`.
+    pub fn keep_blocks(&self, blocks: u64) -> &Self {
+        lock(&self.state).kept_blocks = Some(blocks);
+        self
+    }
+    /// An archive node that holds every block, asked as the live client asks its own: only for
+    /// blocks more than `RECENT_BLOCKS` behind the finalized head the client last read. A node
+    /// that keeps fewer than that still fails the reads in between, and so does a read by a
+    /// client whose last head is old: it still takes the block for recent.
+    pub fn with_archive(&self) -> &Self {
+        lock(&self.state).archive = true;
+        self
     }
     /// A runtime upgrade to `runtime`, changing `changed` among the items the client uses.
     pub fn upgrade(&self, runtime: Runtime, changed: Option<&'static str>) {
@@ -339,6 +367,19 @@ fn gate(s: &State) -> Result<(), ClientError> {
     s.changed.map_or(Ok(()), |item| {
         Err(ClientError::RuntimeMismatch { got: s.runtime.spec_version, item })
     })
+}
+
+/// Whether the node the client would ask still holds the state at `block`: the archive when
+/// there is one and the block is old against `seen_head`, the highest head the client has read
+/// (`LiveChain::reader`), else the node itself, which prunes behind the head the chain is at.
+fn held(s: &State, block: u64, seen_head: u64) -> Result<(), ClientError> {
+    if s.archive && block.saturating_add(RECENT_BLOCKS) < seen_head {
+        return Ok(());
+    }
+    match s.kept_blocks {
+        Some(kept) if block.saturating_add(kept) < finalized(s) => Err(ClientError::Unavailable),
+        _ => Ok(()),
+    }
 }
 
 /// Every UID of a row is a registered neuron (the runtime's `UidVecContainInvalidOne` check).
@@ -490,7 +531,29 @@ fn apply_due_reveals(s: &mut State) {
 impl FakeClient {
     fn read<T>(&self, f: impl FnOnce(&State) -> Result<T, ClientError>) -> Result<T, ClientError> {
         let s = lock(&self.state);
+        self.head_gate(&s)?;
+        f(&s)
+    }
+
+    /// What a read or write at the finalized head meets first. A node that answers shows the
+    /// client its head, as every such read of `LiveChain` goes through its head watch.
+    fn head_gate(&self, s: &State) -> Result<(), ClientError> {
+        if s.available {
+            self.seen_head.fetch_max(finalized(s), Ordering::Relaxed);
+        }
+        gate(s)
+    }
+
+    /// A read of the state at `block`, which the node must still hold. No read of the head: it
+    /// does not move what the client takes for recent.
+    fn read_at<T>(
+        &self,
+        block: Block,
+        f: impl FnOnce(&State) -> Result<T, ClientError>,
+    ) -> Result<T, ClientError> {
+        let s = lock(&self.state);
         gate(&s)?;
+        held(&s, block.get(), self.seen_head.load(Ordering::Relaxed))?;
         f(&s)
     }
 
@@ -556,7 +619,7 @@ impl ChainClient for FakeClient {
         self.read(|s| params_at(s, netuid, finalized(s)))
     }
     async fn subnet_at(&self, netuid: Netuid, block: Block) -> Result<SubnetParams, ClientError> {
-        self.read(|s| params_at(s, netuid, block.get()))
+        self.read_at(block, |s| params_at(s, netuid, block.get()))
     }
     async fn metagraph(&self, netuid: Netuid) -> Result<Metagraph, ClientError> {
         self.read(|s| {
@@ -568,7 +631,7 @@ impl ChainClient for FakeClient {
     }
     async fn weights(&self, netuid: Netuid, uid: Uid) -> Result<Vec<(Uid, u16)>, ClientError> {
         let mut s = lock(&self.state);
-        gate(&s)?;
+        self.head_gate(&s)?;
         if netuid != s.params.netuid {
             return Err(ClientError::NoSubnet);
         }
@@ -594,7 +657,7 @@ impl ChainClient for FakeClient {
     }
     async fn set_weights(&self, netuid: Netuid, row: &WeightRow) -> Result<Landed, ClientError> {
         let mut s = lock(&self.state);
-        gate(&s)?;
+        self.head_gate(&s)?;
         if netuid != s.params.netuid {
             return Err(ClientError::NoSubnet);
         }
@@ -625,15 +688,18 @@ impl ChainClient for FakeClient {
         Ok(Landed { block: Block::new(block) })
     }
     async fn drand_round_at(&self, block: Block) -> Result<u64, ClientError> {
-        self.read(|s| Ok(drand_round_at(s, block.get())))
+        self.read_at(block, |s| Ok(drand_round_at(s, block.get())))
     }
 
     async fn tip(&self) -> Result<Head, ClientError> {
-        self.read(|s| Ok(Head { block: Block::new(s.block), timestamp_ms: timestamp_of(s.block) }))
+        // The best header, which is no read of the finalized head.
+        let s = lock(&self.state);
+        gate(&s)?;
+        Ok(Head { block: Block::new(s.block), timestamp_ms: timestamp_of(s.block) })
     }
 
     async fn last_epoch_at(&self, netuid: Netuid, block: Block) -> Result<Block, ClientError> {
-        self.read(|s| {
+        self.read_at(block, |s| {
             if netuid != s.params.netuid {
                 return Err(ClientError::NoSubnet);
             }
@@ -643,7 +709,7 @@ impl ChainClient for FakeClient {
     }
 
     async fn timestamp_at(&self, block: Block) -> Result<u64, ClientError> {
-        self.read(|_| Ok(timestamp_of(block.get())))
+        self.read_at(block, |_| Ok(timestamp_of(block.get())))
     }
 
     async fn commit_row(
@@ -653,7 +719,7 @@ impl ChainClient for FakeClient {
         round: u64,
     ) -> Result<Landed, ClientError> {
         let mut s = lock(&self.state);
-        gate(&s)?;
+        self.head_gate(&s)?;
         if netuid != s.params.netuid {
             return Err(ClientError::NoSubnet);
         }
@@ -675,7 +741,7 @@ impl ChainClient for FakeClient {
 
     async fn metagraph_at(&self, netuid: Netuid, block: Block) -> Result<Metagraph, ClientError> {
         // The neurons and owner hotkey as the last change at or before `block` left them.
-        self.read(|s| {
+        self.read_at(block, |s| {
             if netuid != s.params.netuid {
                 return Err(ClientError::NoSubnet);
             }
@@ -691,7 +757,7 @@ impl ChainClient for FakeClient {
         netuid: Netuid,
         block: Block,
     ) -> Result<u64, ClientError> {
-        self.read(|s| {
+        self.read_at(block, |s| {
             if netuid != s.params.netuid {
                 return Err(ClientError::NoSubnet);
             }
@@ -702,7 +768,7 @@ impl ChainClient for FakeClient {
     }
 
     async fn moving_price_at(&self, netuid: Netuid, block: Block) -> Result<u128, ClientError> {
-        self.read(|s| {
+        self.read_at(block, |s| {
             if netuid != s.params.netuid {
                 return Err(ClientError::NoSubnet);
             }
@@ -717,7 +783,7 @@ impl ChainClient for FakeClient {
         uid: Uid,
         block: Block,
     ) -> Result<Vec<(Uid, u16)>, ClientError> {
-        self.read(|s| {
+        self.read_at(block, |s| {
             if netuid != s.params.netuid {
                 return Err(ClientError::NoSubnet);
             }
@@ -732,7 +798,7 @@ impl ChainClient for FakeClient {
         netuid: Netuid,
         block: Block,
     ) -> Result<Option<Vec<u64>>, ClientError> {
-        self.read(|s| {
+        self.read_at(block, |s| {
             if netuid != s.params.netuid {
                 return Err(ClientError::NoSubnet);
             }
@@ -746,7 +812,7 @@ impl ChainClient for FakeClient {
         hotkey: &Hotkey,
         block: Block,
     ) -> Result<u64, ClientError> {
-        self.read(|s| {
+        self.read_at(block, |s| {
             if netuid != s.params.netuid {
                 return Err(ClientError::NoSubnet);
             }
@@ -772,7 +838,7 @@ impl ChainClient for FakeClient {
         block: Block,
     ) -> Result<Option<Vec<(Uid, u16)>>, ClientError> {
         let who = *who;
-        self.read(|s| {
+        self.read_at(block, |s| {
             if netuid != s.params.netuid {
                 return Err(ClientError::NoSubnet);
             }

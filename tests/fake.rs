@@ -471,3 +471,85 @@ async fn the_moving_price_is_read_as_of_a_block() {
         "another subnet has no price here"
     );
 }
+
+/// Every read of the state at `block`, in the trait's order: `Ok` when all were served.
+async fn history_at(client: &impl ChainClient, block: Block) -> Vec<Result<(), ClientError>> {
+    vec![
+        client.drand_round_at(block).await.map(|_| ()),
+        client.subnet_at(NETUID, block).await.map(|_| ()),
+        client.last_epoch_at(NETUID, block).await.map(|_| ()),
+        client.timestamp_at(block).await.map(|_| ()),
+        client.metagraph_at(NETUID, block).await.map(|_| ()),
+        client.pending_server_emission_at(NETUID, block).await.map(|_| ()),
+        client.moving_price_at(NETUID, block).await.map(|_| ()),
+        client.weights_at(NETUID, Uid::new(1), block).await.map(|_| ()),
+        client.miner_emission_at(NETUID, block).await.map(|_| ()),
+        client.hotkey_alpha_at(NETUID, &hot(4), block).await.map(|_| ()),
+        client.revealed_row_at(NETUID, &hot(2), block).await.map(|_| ()),
+    ]
+}
+
+#[tokio::test]
+async fn a_read_behind_the_horizon_fails_as_a_pruned_node_does() {
+    let fake = chain(ConsensusMode::Null, false);
+    let ours = fake.client(hot(2));
+    fake.advance(300);
+    let epoch = Block::new(1_040);
+    assert!(history_at(&ours, epoch).await.iter().all(Result::is_ok), "a fake keeps everything");
+    fake.keep_blocks(256);
+    // The live client's answer when the node has discarded a block's state: an outage.
+    let pruned = history_at(&ours, epoch).await;
+    assert_eq!(pruned.len(), 11);
+    assert!(pruned.iter().all(|read| *read == Err(ClientError::Unavailable)), "{pruned:?}");
+    // The horizon is 256 blocks behind the finalized head, 1,300.
+    assert_eq!(ours.timestamp_at(Block::new(1_043)).await, Err(ClientError::Unavailable));
+    assert!(history_at(&ours, Block::new(1_044)).await.iter().all(Result::is_ok));
+    // It moves with the head, and reads of the head never meet it.
+    fake.advance(1);
+    assert_eq!(ours.timestamp_at(Block::new(1_044)).await, Err(ClientError::Unavailable));
+    assert_eq!(ours.head().await.unwrap().block, Block::new(1_301));
+    assert!(ours.metagraph(NETUID).await.is_ok());
+    fake.set_finality_lag(1);
+    assert!(ours.timestamp_at(Block::new(1_044)).await.is_ok(), "counted from the finalized head");
+}
+
+#[tokio::test]
+async fn the_archive_serves_what_the_node_forgot() {
+    let fake = chain(ConsensusMode::Null, false);
+    let ours = fake.client(hot(2));
+    ours.set_weights(NETUID, &row(ConsensusMode::Null)).await.unwrap();
+    fake.advance(300);
+    let epoch = Block::new(1_040);
+    let paid = ours.miner_emission_at(NETUID, epoch).await.unwrap();
+    assert!(paid.is_some(), "an epoch ran there");
+    fake.keep_blocks(256);
+    assert_eq!(ours.miner_emission_at(NETUID, epoch).await, Err(ClientError::Unavailable));
+    fake.with_archive();
+    // The client picks the node by the head it last read, 1,000 here: the block is recent to
+    // it, and the node it asks has pruned it. The live client fails so until it reads the head.
+    assert_eq!(ours.miner_emission_at(NETUID, epoch).await, Err(ClientError::Unavailable));
+    assert_eq!(ours.tip().await.unwrap().block, Block::new(1_300), "the tip is not that read");
+    assert_eq!(ours.timestamp_at(epoch).await, Err(ClientError::Unavailable));
+    // A client that connects now reads the head as it does so.
+    assert!(fake.client(hot(3)).timestamp_at(epoch).await.is_ok());
+    assert_eq!(ours.head().await.unwrap().block, Block::new(1_300));
+    assert!(history_at(&ours, epoch).await.iter().all(Result::is_ok));
+    assert_eq!(ours.miner_emission_at(NETUID, epoch).await.unwrap(), paid, "the same history");
+}
+
+#[tokio::test]
+async fn the_archive_is_asked_only_for_blocks_the_client_calls_old() {
+    // The live client picks the archive by age (`RECENT_BLOCKS` behind the head), not by what the
+    // node has pruned: a node that keeps less fails the reads in between, archive or not.
+    let recent = sn46_chain::live::RECENT_BLOCKS;
+    let fake = chain(ConsensusMode::Null, false);
+    let ours = fake.client(hot(2));
+    fake.advance(300);
+    fake.keep_blocks(50).with_archive();
+    assert_eq!(ours.head().await.unwrap().block, Block::new(1_300));
+    let behind = |blocks: u64| Block::new(1_300 - blocks);
+    assert!(ours.timestamp_at(behind(50)).await.is_ok(), "the node holds it");
+    assert_eq!(ours.timestamp_at(behind(51)).await, Err(ClientError::Unavailable));
+    assert_eq!(ours.timestamp_at(behind(recent)).await, Err(ClientError::Unavailable));
+    assert!(ours.timestamp_at(behind(recent + 1)).await.is_ok(), "the archive holds it");
+}
