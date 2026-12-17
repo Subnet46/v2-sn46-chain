@@ -3208,7 +3208,7 @@ dependencies = [
 [[package]]
 name = "sn46-types"
 version = "0.0.0"
-source = "git+ssh://git@github.com/Subnet46/v2-sn46-shared.git?rev=664f20cfa018a9ed789c724ac082e7c58f157f29#664f20cfa018a9ed789c724ac082e7c58f157f29"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-shared.git?rev=ca82d5ceed2a11a6d29446b9f2b4f05a82c9e238#ca82d5ceed2a11a6d29446b9f2b4f05a82c9e238"
 dependencies = [
  "blake2",
  "bs58",
